@@ -1,5 +1,7 @@
 # fastasfuck
 
+> **abliter8-ai fork (`perf/mistral5-batched-decode`):** Adds multi-stream packed decoding for Mistral 5 (`141.8 tok/s` short `C=8`, `+115.5%` vs upstream; `68.0 tok/s` cold 8K batching-only `C=8`, `+64%`). See **[BUILD-ABLITER8.md](BUILD-ABLITER8.md)** and the companion repo **[abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)**.
+
 <p align="center">
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-6f42c1"></a>
   <img alt="Platform: Arch Linux, AMD Strix Halo (gfx1151)" src="https://img.shields.io/badge/platform-Arch%20Linux%20%C2%B7%20Strix%20Halo%20gfx1151-1abc9c">

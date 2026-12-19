@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -277,6 +278,29 @@ public:
                 vision_max_ns_.load()};
     }
 
+    struct BatchRun {
+        int seq;
+        std::span<const int32_t> ids;
+    };
+    struct KeepRun {
+        int seq;
+        int64_t rows;
+        bool drop;
+    };
+    struct MtpDraftRun {
+        int seq;
+        int32_t token_id;
+        int64_t step;
+        float inv_T;
+        int64_t n_valid;
+    };
+
+    // Runs occupy contiguous rows in request order. Resolve every member before starting the next verify.
+    std::vector<float> forward_batch_verify(std::span<const BatchRun> runs);
+    void keep_verify_batch(std::span<const KeepRun> runs);
+    std::vector<MtpTop2> forward_mtp_top2_batch(std::span<const MtpDraftRun> runs);
+    std::vector<MtpCands> forward_mtp_cands_batch(std::span<const MtpDraftRun> runs);
+
     // Fast GPU-side verify rollback: forward_verify saves GDP states to spare buffers + GDP projections for partial keep.
     std::vector<float> forward_verify(const std::vector<int32_t> &ids, int64_t n_logits, int seq = 0);
     void keep_verify(int seq, int64_t rows);
@@ -315,20 +339,33 @@ private:
         DeviceBuffer<uint8_t> verify_prev_h;
         bool verify_pending = false;
         int64_t verify_pos0 = 0;
+        int64_t verify_row = 0;  // Base in the packed GDP, KV8 and hidden-state rollback buffers.
         int64_t verify_T = 0;
         std::vector<int32_t> verify_ids;
         int64_t mtp_step0_pos = -1;
         int32_t mtp_step0_tok = -1;
     };
 
+    struct Segment {
+        int seq;
+        int64_t first, rows, pos;
+    };
+    using Segments = std::span<const Segment>;
+
     void ensure_rows_for_write(SeqState &st, int64_t write_start, int64_t write_end);
     void truncate_rows(SeqState &st, int64_t keep);
     std::vector<float> forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq, bool save_verify,
                                     const ImageInput *image = nullptr,
-                                    std::vector<std::vector<float>> *out_block_residuals = nullptr);
-    void run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify);
-    bool run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, SeqState &st, const void *x_in, void *out,
-                       int64_t T, int64_t pos0, bool x_rot_ready = false, bool save_verify = false);
+                                    std::vector<std::vector<float>> *out_block_residuals = nullptr, Segments runs = {});
+    void run_block(Segments runs, int64_t b_idx, int64_t T, bool save_verify);
+    bool run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, Segments runs, const void *x_in, void *out,
+                       int64_t T, bool x_rot_ready = false, bool save_verify = false);
+    void run_dsa_attention(const Mistral5Model::Block &b, int dsa_layer_idx, const Segment &run, int64_t query0,
+                           bool save_verify);
+    void resolve_verify(SeqState &st, int64_t rows);
+    void catch_up_mtp(std::span<const KeepRun> runs);
+    void run_mtp_batch(std::span<const MtpDraftRun> runs);
+    void pick_mtp_batch(std::span<const MtpDraftRun> runs, std::span<MtpTop2> picks, std::span<MtpCands> cands);
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
                      bool shared_from_rot = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
@@ -368,7 +405,6 @@ private:
     DeviceBuffer<int32_t> moe_ids_;
     DeviceBuffer<uint8_t> moe_lat_, moe_x_grouped_, moe_h_, moe_e_acc_, moe_ws_;
     DeviceBuffer<uint32_t> moe_err_;
-    DeviceBuffer<uint8_t> mtp_emb_, mtp_cat_, mtp_h_;
     DeviceBuffer<uint8_t> mtp_emb_batch_, mtp_h_batch_, mtp_cat_batch_;
     DeviceBuffer<float> logits_buf_;
     DeviceBuffer<int32_t> ids_dev_;

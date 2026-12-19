@@ -1464,9 +1464,16 @@ void Engine::run(Job &job, Slot &sl) {
                     (end == P && !req.prefill_only) ? 1 : 0, cands, n_valid,
                     (end == P && !req.prefill_only) ? masks_for({}) : nullptr);
             } else {
-                logits = sl.be->forward_rows(std::vector<int32_t>(req.prompt.begin() + pos, req.prompt.begin() + end),
-                                          (end == P && !req.prefill_only) ? 1 : 0, cands, n_valid,
-                                          (end == P && !req.prefill_only) ? masks_for({}) : nullptr);
+                const std::vector<int32_t> ids(req.prompt.begin() + pos, req.prompt.begin() + end);
+                const int64_t n_logits = (end == P && !req.prefill_only) ? 1 : 0;
+                const auto *masks = n_logits ? masks_for({}) : nullptr;
+                if (sl.proxy) {
+                    // Another slot can start decoding after chunk_end() but before we acquire the GPU.
+                    if (!sl.proxy->try_prefill(ids, n_logits, cands, n_valid, masks, options_.shared_chunk, logits))
+                        continue;
+                } else {
+                    logits = sl.be->forward_rows(ids, n_logits, cands, n_valid, masks);
+                }
             }
             sl.seq.insert(sl.seq.end(), prompt.begin() + pos, prompt.begin() + end);
             {  // per chunk, so /metrics' prefill counter moves during a long prefill

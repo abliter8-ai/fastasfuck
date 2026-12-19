@@ -1,0 +1,196 @@
+diff --git a/serve/engine.cpp b/serve/engine.cpp
+index b3388c1..0e688f1 100644
+--- a/serve/engine.cpp
++++ b/serve/engine.cpp
+@@ -1464,9 +1464,16 @@ void Engine::run(Job &job, Slot &sl) {
+                     (end == P && !req.prefill_only) ? 1 : 0, cands, n_valid,
+                     (end == P && !req.prefill_only) ? masks_for({}) : nullptr);
+             } else {
+-                logits = sl.be->forward_rows(std::vector<int32_t>(req.prompt.begin() + pos, req.prompt.begin() + end),
+-                                          (end == P && !req.prefill_only) ? 1 : 0, cands, n_valid,
+-                                          (end == P && !req.prefill_only) ? masks_for({}) : nullptr);
++                const std::vector<int32_t> ids(req.prompt.begin() + pos, req.prompt.begin() + end);
++                const int64_t n_logits = (end == P && !req.prefill_only) ? 1 : 0;
++                const auto *masks = n_logits ? masks_for({}) : nullptr;
++                if (sl.proxy) {
++                    // Another slot can start decoding after chunk_end() but before we acquire the GPU.
++                    if (!sl.proxy->try_prefill(ids, n_logits, cands, n_valid, masks, options_.shared_chunk, logits))
++                        continue;
++                } else {
++                    logits = sl.be->forward_rows(ids, n_logits, cands, n_valid, masks);
++                }
+             }
+             sl.seq.insert(sl.seq.end(), prompt.begin() + pos, prompt.begin() + end);
+             {  // per chunk, so /metrics' prefill counter moves during a long prefill
+diff --git a/serve/seq_backend.cpp b/serve/seq_backend.cpp
+index 6e17352..5edd6a5 100644
+--- a/serve/seq_backend.cpp
++++ b/serve/seq_backend.cpp
+@@ -78,16 +78,23 @@ bool GpuArbiter::others_decoding_locked(int seq) const {
+     return false;
+ }
+ 
++// Do not let a stream of new drafts and verifies reclaim every GPU turn once the decode quantum is met.
++// A hold or a decoding slot's own forward must never block the verifies that let a prefill make progress.
++bool GpuArbiter::prefill_due_locked(double now) const {
++    if (prefill_waiting_.empty() || decoding_.empty() ||
++        stats_.verify_batches - last_prefill_batch_ < prefill_yield_batches_) return false;
++    for (int seq : prefill_waiting_)
++        if (!decoding_.count(seq) && prefill_turn_locked(seq, now)) return true;
++    return false;
++}
++
+ bool GpuArbiter::can_run_locked(int seq, Kind kind, double now) const {
+     if (busy_) return false;
+     if (kind == Kind::Hint) return true;
+     if (kind == Kind::Resolve) return resolving_.count(seq) > 0;
+     if (!resolving_.empty()) return false;  // the batch's resolutions first (its shared workspaces)
+ 
+-    // Batch runs before heavy Prefill, but lightweight Call (restore_snapshot, short prefill <= 128)
+-    // must slip in so waiting slots can join the active decode batch immediately.
+-    if (kind == Kind::Prefill && lead_ready_locked(now)) return false;
+-    if (kind == Kind::Prefill && has_pending_verifies_locked()) return false;
++    if (kind == Kind::Prefill && has_pending_verifies_locked() && !prefill_due_locked(now)) return false;
+ 
+     // Deficit Round Robin Event-Driven Quantum Interleaving:
+     // If other slots are actively decoding and this slot is running an exclusive prefill chunk (not decoding itself),
+@@ -134,7 +141,7 @@ bool GpuArbiter::poisoned_locked(int seq) const {
+     return failed_ || epoch_[(size_t)seq] != failures_;
+ }
+ 
+-bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t rows) {
++bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t rows, int64_t shared_chunk) {
+     std::unique_lock<std::mutex> lock(mu_);
+     // A Hint is advisory (reads, prefetches): after a failed call there is nothing trustworthy left to read,
+     // so it skips f and reports false instead of throwing - an advisory call must never be what takes a worker
+@@ -163,6 +170,10 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
+         if (poisoned_locked(seq)) {
+             cv_.notify_all();  // refused below, without running: a prefill that yielded to it has to look again
+         } else if (!decoding_.count(seq)) {
++            if (shared_chunk > 0 && rows > shared_chunk && others_decoding_locked(seq)) {
++                cv_.notify_all();
++                return false;
++            }
+             last_prefill_batch_ = stats_.verify_batches;
+             last_prefill_seq_ = seq;
+             prefill_rows_[(size_t)seq] += rows;
+@@ -231,7 +242,7 @@ bool GpuArbiter::run_concurrent(int seq, bool advisory, const std::function<void
+ }
+ 
+ bool GpuArbiter::lead_ready_locked(double now) const {
+-    if (busy_ || !resolving_.empty() || !calls_waiting_.empty()) return false;
++    if (busy_ || !resolving_.empty() || !calls_waiting_.empty() || prefill_due_locked(now)) return false;
+     double first = 0;
+     int waiting = 0;
+     bool first_alone = false;  // the oldest waiting run can't share a forward: no partner to wait for
+@@ -354,7 +365,7 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
+ }
+ 
+ bool GpuArbiter::draft_ready_locked(double now) const {
+-    if (busy_ || !resolving_.empty() || !calls_waiting_.empty()) return false;
++    if (busy_ || !resolving_.empty() || !calls_waiting_.empty() || prefill_due_locked(now)) return false;
+     double first = 0;
+     int waiting = 0;
+     for (const auto &[s, d] : pending_drafts_) {
+@@ -874,12 +885,17 @@ std::vector<float> SeqBackend::forward_verify(const std::vector<int32_t> &ids, i
+ LogitRows SeqBackend::forward_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
+                                    const LogitMasks *masks) {
+     LogitRows l;
+-    const GpuArbiter::Kind k = (ids.size() > 128) ? GpuArbiter::Kind::Prefill : GpuArbiter::Kind::Call;
+-    arb_.run(seq_, k, [&] { l = arb_.backend().forward_rows(seq_, ids, n_logits, cands, n_valid, masks); },
+-             (int64_t)ids.size());
++    try_prefill(ids, n_logits, cands, n_valid, masks, 0, l);
+     return l;
+ }
+ 
++bool SeqBackend::try_prefill(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
++                             const LogitMasks *masks, int64_t shared_chunk, LogitRows &out) {
++    const auto kind = ids.size() > 128 ? GpuArbiter::Kind::Prefill : GpuArbiter::Kind::Call;
++    return arb_.run(seq_, kind, [&] { out = arb_.backend().forward_rows(seq_, ids, n_logits, cands, n_valid, masks); },
++                    static_cast<int64_t>(ids.size()), shared_chunk);
++}
++
+ LogitRows SeqBackend::forward_verify_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands,
+                                           int64_t n_valid, const LogitMasks *masks) {
+     STRIX_CHECK(n_logits == (int64_t)ids.size(), "SeqBackend::forward_verify_rows: ", n_logits, " logits rows for ",
+diff --git a/serve/seq_backend.hpp b/serve/seq_backend.hpp
+index 5149cb8..0139c42 100644
+--- a/serve/seq_backend.hpp
++++ b/serve/seq_backend.hpp
+@@ -48,7 +48,9 @@ public:
+     // call on suspect state must fail the request cleanly), a Hint - advisory reads and prefetches - skips f and
+     // returns false: an advisory call must never be what takes a slot's worker down (serve/engine.cpp).
+     // rows: a Prefill's token count (the ordering of waiting prefills, prefill_turn_locked).
+-    bool run(int seq, Kind kind, const std::function<void()> &f, int64_t rows = 0);
++    // A queued text prefill may become too large when another slot starts decoding. In that case
++    // return false before charging a turn so the engine can recompute its chunk and lookahead.
++    bool run(int seq, Kind kind, const std::function<void()> &f, int64_t rows = 0, int64_t shared_chunk = 0);
+     // Runs a per-seq read or export (export_snapshot, export_small_snapshot, snapshot/pos metadata reads) without
+     // acquiring or blocking on busy_, so concurrent forwards/verifies on other slots never stall or wait for it.
+     // Whole-backend reset() waits until every concurrent call finishes; per-seq reset(seq) waits on seq's own.
+@@ -150,6 +152,7 @@ private:
+     void fail_locked();  // a call failed with the backend failed(): every seq refuses until its reset
+     bool can_run_locked(int seq, Kind kind, double now) const;
+     bool has_pending_verifies_locked() const;
++    bool prefill_due_locked(double now) const;
+     bool others_decoding_locked(int seq) const;
+     // seq's waiting prefill may run: it is next among those waiting outside decode - the fewest rows run for its
+     // request (a short tool result goes before a long cold prompt), ties round-robin - and no slot with fewer rows
+@@ -247,6 +250,8 @@ public:
+     std::vector<float> forward_verify(const std::vector<int32_t> &ids, int64_t n_logits) override;
+     LogitRows forward_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
+                            const LogitMasks *masks = nullptr) override;
++    bool try_prefill(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
++                     const LogitMasks *masks, int64_t shared_chunk, LogitRows &out);
+     LogitRows forward_verify_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
+                                   const LogitMasks *masks = nullptr) override;
+     bool has_vision() const override { return be().has_vision(); }
+diff --git a/tools/test_arbiter_prefill.cpp b/tools/test_arbiter_prefill.cpp
+index bd2c044..2eaa03b 100644
+--- a/tools/test_arbiter_prefill.cpp
++++ b/tools/test_arbiter_prefill.cpp
+@@ -279,6 +279,36 @@ void test_new_request_starts_at_zero() {
+     std::printf("  [PASS] test_new_request_starts_at_zero\n");
+ }
+ 
++// A full-size chunk can be queued before another slot switches from prefill to decode.
++void test_recheck_shared_chunk() {
++    Slots t;
++    std::atomic<bool> held{false}, release{false};
++    std::thread blocker([&] {
++        t.arb.run(6, GpuArbiter::Kind::Call, [&] {
++            held = true;
++            while (!release) std::this_thread::sleep_for(50us);
++        });
++    });
++    wait_for("the held GPU", [&] { return held.load(); });
++    bool ran = false;
++    LogitRows out;
++    std::thread queued([&] {
++        ran = t.s[1]->try_prefill(std::vector<int32_t>(8192, 1), 0, false, 0, nullptr, 1024, out);
++    });
++    wait_for("the full chunk", [&] { return t.arb.prefill_waiting_count() == 1; });
++    t.arb.set_decoding(7, true);
++    release = true;
++    blocker.join();
++    within("recheck the queued chunk", 5s, [&] { queued.join(); });
++    STRIX_CHECK(!ran, "ran a stale full prefill beside a decoder");
++    within("retry the shared chunk without a wasted turn", 5s, [&] {
++        STRIX_CHECK(t.s[1]->try_prefill(std::vector<int32_t>(1024, 1), 0, false, 0, nullptr, 1024, out),
++                    "shared chunk declined");
++    });
++    t.arb.set_decoding(7, false);
++    std::printf("  [PASS] test_recheck_shared_chunk\n");
++}
++
+ // A decoding slot's own long forward must not yield to a prefill that waits for decode batches: only that slot
+ // can run them.
+ void test_no_yield_to_a_gated_prefill() {
+@@ -706,6 +736,7 @@ int main(int argc, char **argv) {
+         {"pass_bound", test_pass_bound},
+         {"pass_bound_several_waiting", test_pass_bound_several_waiting},
+         {"new_request_starts_at_zero", test_new_request_starts_at_zero},
++        {"recheck_shared_chunk", test_recheck_shared_chunk},
+         {"no_yield_to_a_gated_prefill", test_no_yield_to_a_gated_prefill},
+         {"refused_prefill_wakes_the_rest", test_refused_prefill_wakes_the_rest},
+         {"short_runs_back_to_back", test_short_runs_back_to_back},

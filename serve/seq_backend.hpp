@@ -48,7 +48,9 @@ public:
     // call on suspect state must fail the request cleanly), a Hint - advisory reads and prefetches - skips f and
     // returns false: an advisory call must never be what takes a slot's worker down (serve/engine.cpp).
     // rows: a Prefill's token count (the ordering of waiting prefills, prefill_turn_locked).
-    bool run(int seq, Kind kind, const std::function<void()> &f, int64_t rows = 0);
+    // A queued text prefill may become too large when another slot starts decoding. In that case
+    // return false before charging a turn so the engine can recompute its chunk and lookahead.
+    bool run(int seq, Kind kind, const std::function<void()> &f, int64_t rows = 0, int64_t shared_chunk = 0);
     // Runs a per-seq read or export (export_snapshot, export_small_snapshot, snapshot/pos metadata reads) without
     // acquiring or blocking on busy_, so concurrent forwards/verifies on other slots never stall or wait for it.
     // Whole-backend reset() waits until every concurrent call finishes; per-seq reset(seq) waits on seq's own.
@@ -150,6 +152,7 @@ private:
     void fail_locked();  // a call failed with the backend failed(): every seq refuses until its reset
     bool can_run_locked(int seq, Kind kind, double now) const;
     bool has_pending_verifies_locked() const;
+    bool prefill_due_locked(double now) const;
     bool others_decoding_locked(int seq) const;
     // seq's waiting prefill may run: it is next among those waiting outside decode - the fewest rows run for its
     // request (a short tool result goes before a long cold prompt), ties round-robin - and no slot with fewer rows
@@ -247,6 +250,8 @@ public:
     std::vector<float> forward_verify(const std::vector<int32_t> &ids, int64_t n_logits) override;
     LogitRows forward_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
                            const LogitMasks *masks = nullptr) override;
+    bool try_prefill(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
+                     const LogitMasks *masks, int64_t shared_chunk, LogitRows &out);
     LogitRows forward_verify_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
                                   const LogitMasks *masks = nullptr) override;
     bool has_vision() const override { return be().has_vision(); }

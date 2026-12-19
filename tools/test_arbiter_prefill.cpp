@@ -279,6 +279,36 @@ void test_new_request_starts_at_zero() {
     std::printf("  [PASS] test_new_request_starts_at_zero\n");
 }
 
+// A full-size chunk can be queued before another slot switches from prefill to decode.
+void test_recheck_shared_chunk() {
+    Slots t;
+    std::atomic<bool> held{false}, release{false};
+    std::thread blocker([&] {
+        t.arb.run(6, GpuArbiter::Kind::Call, [&] {
+            held = true;
+            while (!release) std::this_thread::sleep_for(50us);
+        });
+    });
+    wait_for("the held GPU", [&] { return held.load(); });
+    bool ran = false;
+    LogitRows out;
+    std::thread queued([&] {
+        ran = t.s[1]->try_prefill(std::vector<int32_t>(8192, 1), 0, false, 0, nullptr, 1024, out);
+    });
+    wait_for("the full chunk", [&] { return t.arb.prefill_waiting_count() == 1; });
+    t.arb.set_decoding(7, true);
+    release = true;
+    blocker.join();
+    within("recheck the queued chunk", 5s, [&] { queued.join(); });
+    STRIX_CHECK(!ran, "ran a stale full prefill beside a decoder");
+    within("retry the shared chunk without a wasted turn", 5s, [&] {
+        STRIX_CHECK(t.s[1]->try_prefill(std::vector<int32_t>(1024, 1), 0, false, 0, nullptr, 1024, out),
+                    "shared chunk declined");
+    });
+    t.arb.set_decoding(7, false);
+    std::printf("  [PASS] test_recheck_shared_chunk\n");
+}
+
 // A decoding slot's own long forward must not yield to a prefill that waits for decode batches: only that slot
 // can run them.
 void test_no_yield_to_a_gated_prefill() {
@@ -706,6 +736,7 @@ int main(int argc, char **argv) {
         {"pass_bound", test_pass_bound},
         {"pass_bound_several_waiting", test_pass_bound_several_waiting},
         {"new_request_starts_at_zero", test_new_request_starts_at_zero},
+        {"recheck_shared_chunk", test_recheck_shared_chunk},
         {"no_yield_to_a_gated_prefill", test_no_yield_to_a_gated_prefill},
         {"refused_prefill_wakes_the_rest", test_refused_prefill_wakes_the_rest},
         {"short_runs_back_to_back", test_short_runs_back_to_back},

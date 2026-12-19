@@ -151,24 +151,115 @@ LmBackend::MtpDraftCands Mistral5Backend::forward_mtp_cands(int seq, int32_t tok
     return out;
 }
 
-std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) {
-    std::vector<LogitRows> out;
-    out.reserve(runs.size());
-    for (const auto &r : runs) {
-        check_seq(r.seq, "verify_batch");
-        const int64_t n_logits = static_cast<int64_t>(r.ids.size());
-        if (r.masks != nullptr) r.masks->check(n_logits, logits_row(), "Mistral5Backend::verify_batch");
-        if (!cands || n_logits == 0) {
-            LogitRows l = LogitRows::from_full(session_->forward_verify(r.ids, n_logits, r.seq), logits_row());
-            if (r.masks != nullptr) apply_masks(l, *r.masks);
-            out.push_back(std::move(l));
-        } else {
-            prepare_candidates(n_valid, r.masks, n_logits);
-            session_->forward_verify(r.ids, n_logits, r.seq);
-            out.push_back(candidate_rows(n_logits));
-        }
+std::vector<Top2> Mistral5Backend::forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) {
+    if (runs.size() == 1) {
+        const auto &r = runs.front();
+        return {forward_mtp_top2(r.seq, r.token_id, r.step, r.inv_T)};
+    }
+    std::vector<Mistral5Session::MtpDraftRun> batch;
+    for (const auto &r : runs) batch.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid});
+    std::vector<Top2> out;
+    for (const auto &t : session_->forward_mtp_top2_batch(batch))
+        out.push_back({t.best, t.best_v, t.second_v, t.nan, t.p_top1});
+    return out;
+}
+
+std::vector<LmBackend::MtpDraftCands> Mistral5Backend::forward_mtp_cands_batch(const std::vector<MtpDraftRun> &runs) {
+    if (runs.size() == 1) {
+        const auto &r = runs.front();
+        return {forward_mtp_cands(r.seq, r.token_id, r.step, r.inv_T, r.n_valid)};
+    }
+    std::vector<Mistral5Session::MtpDraftRun> batch;
+    for (const auto &r : runs) batch.push_back({r.seq, r.token_id, r.step, r.inv_T, r.n_valid});
+    std::vector<MtpDraftCands> out;
+    for (const auto &t : session_->forward_mtp_cands_batch(batch)) {
+        auto &c = out.emplace_back();
+        c.best = t.best;
+        c.best_v = t.best_v;
+        c.second_v = t.second_v;
+        c.nan = t.nan;
+        c.p_top1 = t.p_top1;
+        std::copy_n(t.id, MtpDraftCands::kCands, c.id);
+        std::copy_n(t.v, MtpDraftCands::kCands, c.v);
     }
     return out;
+}
+
+std::vector<LogitRows> Mistral5Backend::verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) {
+    STRIX_CHECK(!runs.empty() && runs.size() <= static_cast<size_t>(n_seqs_), "invalid Mistral 5 verify batch");
+    std::vector<Mistral5Session::BatchRun> batch;
+    std::vector<kernels::LogitBiasEntry> bias;
+    LogitMasks masks;
+    int64_t rows = 0;
+    for (const auto &r : runs) {
+        check_seq(r.seq, "verify_batch");
+        const int64_t n = static_cast<int64_t>(r.ids.size());
+        STRIX_CHECK(n > 0 && rows + n <= max_verify_rows(), "Mistral5Backend: invalid verify row count");
+        if (r.masks) {
+            r.masks->check(n, logits_row(), "Mistral5Backend::verify_batch");
+            if (r.masks->has_bits()) masks.words = std::max(masks.words, r.masks->words);
+            if (cands && r.masks->has_bias()) {
+                const auto &b = *r.masks->bias;
+                for (size_t i = 0; i < b.id.size(); ++i)
+                    bias.push_back({static_cast<int32_t>(rows), static_cast<int32_t>(n), b.id[i], b.v[i]});
+            }
+        }
+        batch.push_back({r.seq, r.ids});
+        rows += n;
+    }
+    if (cands) {
+        if (masks.words) {
+            masks.rows = rows;
+            masks.bits.assign(rows * masks.words, ~0u);
+            int64_t at = 0;
+            for (const auto &r : runs) {
+                if (r.masks && r.masks->has_bits()) {
+                    for (int64_t i = 0; i < r.masks->rows; ++i)
+                        std::copy_n(r.masks->row(i), r.masks->words, masks.bits.begin() + (at + i) * masks.words);
+                }
+                at += static_cast<int64_t>(r.ids.size());
+            }
+        }
+        session_->want_candidates(n_valid, masks.bits.data(), masks.rows, masks.words, bias.data(), bias.size());
+    }
+
+    auto logits = session_->forward_batch_verify(batch);
+    if (runs.size() == 1) {
+        LogitRows l = cands ? candidate_rows(rows) : LogitRows::from_full(std::move(logits), logits_row());
+        if (!cands && runs.front().masks) apply_masks(l, *runs.front().masks);
+        std::vector<LogitRows> out;
+        out.push_back(std::move(l));
+        return out;
+    }
+    const auto &all = session_->candidates();
+    std::vector<LogitRows> out;
+    out.reserve(runs.size());
+    int64_t at = 0;
+    for (const auto &r : runs) {
+        auto &l = out.emplace_back();
+        l.rows = static_cast<int64_t>(r.ids.size());
+        l.row = logits_row();
+        if (cands) {
+            l.cands = kernels::kLogitCands;
+            l.nan.assign(all.nan.begin() + at, all.nan.begin() + at + l.rows);
+            for (int64_t i = at * l.cands; i < (at + l.rows) * l.cands; ++i) {
+                l.cand_id.push_back(all.cand[i].id);
+                l.cand_v.push_back(all.cand[i].v);
+            }
+        } else {
+            l.full.assign(logits.begin() + at * l.row, logits.begin() + (at + l.rows) * l.row);
+            if (r.masks) apply_masks(l, *r.masks);
+        }
+        at += l.rows;
+    }
+    return out;
+}
+
+void Mistral5Backend::keep_verify_batch(const std::vector<VerifyResolve> &runs) {
+    std::vector<Mistral5Session::KeepRun> batch;
+    batch.reserve(runs.size());
+    for (const auto &r : runs) batch.push_back({r.seq, r.rows, r.drop});
+    session_->keep_verify_batch(batch);
 }
 
 void Mistral5Backend::keep_verify(int seq, int64_t rows, int32_t carry) {

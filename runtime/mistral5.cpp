@@ -29,6 +29,7 @@
 #include "runtime/head_build.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -448,9 +449,6 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     STRIX_HIP_CHECK(hipMemsetAsync(moe_err_.get(), 0, 16, stream_), "moe_err zero");
 
     if (use_mtp_) {
-        mtp_emb_ = alloc_act(dm.d, "mtp_emb");
-        mtp_cat_ = alloc_act(dm.d * 2, "mtp_cat");
-        mtp_h_ = alloc_act(dm.d, "mtp_h");
         const int64_t mc = std::min<int64_t>(max_chunk_, 512);
         mtp_emb_batch_ = alloc_act(mc * dm.d, "mtp_emb_b");
         mtp_h_batch_ = alloc_act(mc * dm.d, "mtp_h_b");
@@ -460,8 +458,8 @@ Mistral5Session::Mistral5Session(const Mistral5Model &model, int64_t capacity, i
     logits_buf_ = DeviceBuffer<float>(static_cast<size_t>(max_logits_rows_ * dm.vocab), "logits_buf");
     ids_dev_ = DeviceBuffer<int32_t>(static_cast<size_t>(max_chunk_), "ids_dev");
     emb_err_ = DeviceBuffer<EmbeddingError>(1, "emb_err");
-    mtp_pick_dev_ = DeviceBuffer<MtpPick>(1, "mtp_pick");
-    inv_T_dev_ = DeviceBuffer<float>(1, "inv_T");
+    mtp_pick_dev_ = DeviceBuffer<MtpPick>(kMaxVerifyRows, "mtp_pick");
+    inv_T_dev_ = DeviceBuffer<float>(kMaxVerifyRows, "inv_T");
     zero_err_ = DeviceBuffer<uint32_t>(3, "zero_err");
     STRIX_HIP_CHECK(hipMemsetAsync(zero_err_.get(), 0, 3 * sizeof(uint32_t), stream_), "zero_err zero");
     reset_all();
@@ -907,7 +905,8 @@ void Mistral5Session::run_linear(const void *x, const QWeightView &w, void *y, i
         return;
     }
     STRIX_CHECK(w.bits == 8, "Mistral5Session: unsupported QWeightView bits=", w.bits);
-    if (M >= 16 && (w.q8.K % 64) == 0) {
+    // Keep the entire verify range on the same reduction as a solo decode, including a full 16-row batch.
+    if (M > kMaxVerifyRows && (w.q8.K % 64) == 0) {
         linear_q8_wmma(x, w.q8, y, M, act, out_act, stream_);
     } else {
         linear_q8(x, w.q8, y, M, act, out_act, stream_);
@@ -947,28 +946,77 @@ void Mistral5Session::want_candidates(int64_t n_valid, const uint32_t *mask_bits
     }
 }
 
-bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, SeqState &st, const void *x_in,
-                                    void *out, int64_t T, int64_t pos0, bool x_rot_ready, bool save_verify) {
+bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer_idx, Segments runs, const void *x_in,
+                                    void *out, int64_t T, bool x_rot_ready, bool save_verify) {
     const auto &dm = model_.dims();
     const Act act = model_.act();
-    const int64_t q_dim = dm.q_dim(), kv_dim = dm.kv_dim();
-    const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
-    uint8_t *k_idx_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_bk_base(dsa_layer_idx) : kv_pool_->mtp_bk_base();
-    const int32_t *bt = st.dev_block_table.get();
-    const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
 
-    // 1. QKV projection + split into dsa_q_, k_cache, v_cache
     if (x_rot_ready && b.attn_qkv.bits == 10) {
         if (T <= 16) ht4_sc_.ensure_y(T * b.attn_qkv.ht4.N);
         linear_ht4_from_rot(ht4_sc_.x_f16, b.attn_qkv.ht4, dsa_qkv_.get(), ht4_sc_.y_f32, T, act, stream_);
     } else {
         run_linear(x_in, b.attn_qkv, dsa_qkv_.get(), T, act);
     }
+
+    // Project once for the packed rows. Every key is needed by future sparse queries, even at short positions.
+    if (T >= 32 && (dm.d % 64) == 0) {
+        linear_bf16w_wmma(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
+    } else {
+        linear_bf16w(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
+    }
+    int64_t query0 = T;
+    for (const auto &r : runs) {
+        if (r.pos + r.rows > dm.dsa_topk) {
+            query0 = r.first + std::max<int64_t>(0, dm.dsa_topk - r.pos);
+            break;
+        }
+    }
+    if (query0 < T) {
+        const int64_t t_cnt = T - query0;
+        const uint8_t *x_slice = static_cast<const uint8_t *>(x_in) + static_cast<size_t>(query0 * dm.d) * elem_bytes_;
+        layernorm_f32(x_slice, b.idx_q_norm_w, b.idx_q_norm_b, idx_q_in_.get(), t_cnt, dm.d, dm.dsa_norm_eps, act, act,
+                      stream_);
+        run_linear(idx_q_in_.get(), b.idx_wq_b, idx_q_.get(), t_cnt, act);
+        const float w_scale = 1.0f / (std::sqrt(static_cast<float>(dm.idx_dim)) *
+                                      std::sqrt(static_cast<float>(dm.idx_heads)));
+        dsa_indexer_weights_proj(x_slice, b.idx_weights_proj, idx_w_.get(), t_cnt, dm.idx_heads, dm.d, w_scale, act,
+                                 stream_);
+    }
+    for (const auto &r : runs) run_dsa_attention(b, dsa_layer_idx, r, query0, save_verify);
+
+    if (b.attn_wo.bits == 10 && T <= 16) {
+        ht4_sc_.ensure_x(T * b.attn_wo.ht4.K);
+        ht4_sc_.ensure_y(T * b.attn_wo.ht4.N);
+        fwht128_in_f16(dsa_ao_.get(), b.attn_wo.ht4.su, ht4_sc_.x_f16, T, b.attn_wo.ht4.K, act, stream_);
+        linear_ht4_raw(ht4_sc_.x_f16, b.attn_wo.ht4, ht4_sc_.y_f32, T, stream_);
+        return true;
+    }
+    run_linear(dsa_ao_.get(), b.attn_wo, out, T, act);
+    return false;
+}
+
+void Mistral5Session::run_dsa_attention(const Mistral5Model::Block &b, int dsa_layer_idx, const Segment &run,
+                                        int64_t query0, bool save_verify) {
+    const auto &dm = model_.dims();
+    const Act act = model_.act();
+    SeqState &st = seqs_[run.seq];
+    const int64_t pos0 = run.pos, T = run.rows;
+    const int64_t q_dim = dm.q_dim(), kv_dim = dm.kv_dim();
+    const size_t off = static_cast<size_t>(run.first) * elem_bytes_;
+    auto *qkv = dsa_qkv_.get() + off * (q_dim + 2 * kv_dim);
+    auto *q = dsa_q_.get() + off * q_dim;
+    auto *ao = dsa_ao_.get() + off * q_dim;
+    const bool use_kv8 = (kv_q8_ && dsa_layer_idx >= 0);
+    uint8_t *k_idx_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_bk_base(dsa_layer_idx) : kv_pool_->mtp_bk_base();
+    const int32_t *bt = st.dev_block_table.get();
+    const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
+
     if (use_kv8) {
-        void *v_kv_out = (save_verify && T > 1) ? verify_dsa_kv_[static_cast<size_t>(dsa_layer_idx)].get() : nullptr;
-        split_dsa_q_kv8(dsa_qkv_.get(), dsa_q_.get(), v_kv_out, T, q_dim, kv_dim, act, stream_);
-        const void *k_new = dsa_qkv_.get() + static_cast<size_t>(q_dim) * elem_bytes_;
-        const void *v_new = dsa_qkv_.get() + static_cast<size_t>(q_dim + kv_dim) * elem_bytes_;
+        void *v_kv_out = (save_verify && T > 1) ? verify_dsa_kv_[dsa_layer_idx].get() + off * 2 * kv_dim
+                                              : nullptr;
+        split_dsa_q_kv8(qkv, q, v_kv_out, T, q_dim, kv_dim, act, stream_);
+        const void *k_new = qkv + static_cast<size_t>(q_dim) * elem_bytes_;
+        const void *v_new = qkv + static_cast<size_t>(q_dim + kv_dim) * elem_bytes_;
         kv8_commit(k_new, v_new, q_dim + 2 * kv_dim, T, pos0,
                    st.kv8_tail[static_cast<size_t>(dsa_layer_idx)].get(),
                    st.kv8_tail_spare[static_cast<size_t>(dsa_layer_idx)].get(),
@@ -977,32 +1025,17 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     } else {
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
         uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
-        split_dsa_qkv_and_cache(dsa_qkv_.get(), dsa_q_.get(), k_cache, v_cache, T, pos0, q_dim, kv_dim, act, stream_,
+        split_dsa_qkv_and_cache(qkv, q, k_cache, v_cache, T, pos0, q_dim, kv_dim, act, stream_,
                                 bt, page_stride);
     }
 
-    // 2. Always populate indexer k_idx_cache (needed if future tokens exceed dsa_topk!)
-    if (T >= 32 && (dm.d % 64) == 0) {
-        linear_bf16w_wmma(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
-    } else {
-        linear_bf16w(x_in, b.idx_wk, idx_k_.get(), T, dm.idx_dim, dm.d, act, act, stream_);
-    }
-    layernorm_f32_copy_k_idx(idx_k_.get(), b.idx_k_norm_w, b.idx_k_norm_b, k_idx_cache, T, pos0, dm.idx_dim,
+    layernorm_f32_copy_k_idx(idx_k_.get() + off * dm.idx_dim, b.idx_k_norm_w, b.idx_k_norm_b, k_idx_cache, T, pos0, dm.idx_dim,
                              dm.dsa_norm_eps, act, stream_, bt, page_stride);
 
     const int32_t *topk_ptr = nullptr;
     if (pos0 + T > dm.dsa_topk) {
         const int64_t t_start = std::max<int64_t>(0, dm.dsa_topk - pos0);
         const int64_t t_cnt = T - t_start;
-        const uint8_t *x_slice = static_cast<const uint8_t *>(x_in) + static_cast<size_t>(t_start * dm.d) * elem_bytes_;
-        layernorm_f32(x_slice, b.idx_q_norm_w, b.idx_q_norm_b, idx_q_in_.get(), t_cnt, dm.d, dm.dsa_norm_eps, act, act,
-                      stream_);
-        run_linear(idx_q_in_.get(), b.idx_wq_b, idx_q_.get(), t_cnt, act);
-        const float w_scale = 1.0f / (std::sqrt(static_cast<float>(dm.idx_dim)) *
-                                      std::sqrt(static_cast<float>(dm.idx_heads)));
-        dsa_indexer_weights_proj(x_slice, b.idx_weights_proj, idx_w_.get(), t_cnt, dm.idx_heads, dm.d, w_scale, act,
-                                 stream_);
-
         for (int64_t q0 = 0; q0 < t_cnt;) {
             const int64_t P_cur = pos0 + t_start + q0 + 1;
             int64_t mall_qb = (16LL * 1024 * 1024) / std::max<int64_t>(1, P_cur * 2);
@@ -1010,9 +1043,10 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
             else mall_qb = std::max<int64_t>(1, mall_qb);
             const int64_t qb = std::min({scores_batch_, mall_qb, t_cnt - q0});
             const int64_t scores_ld = pos0 + t_start + q0 + qb;
-            const size_t q_off = static_cast<size_t>(q0 * dm.idx_heads * dm.idx_dim) * elem_bytes_;
+            const int64_t query = run.first + t_start + q0 - query0;
+            const size_t q_off = static_cast<size_t>(query * dm.idx_heads * dm.idx_dim) * elem_bytes_;
             void *tws = idx_topk_ws_.get();
-            dsa_indexer_scores_topk(idx_q_.get() + q_off, k_idx_cache, idx_w_.get() + q0 * dm.idx_heads,
+            dsa_indexer_scores_topk(idx_q_.get() + q_off, k_idx_cache, idx_w_.get() + query * dm.idx_heads,
                                     idx_topk_.get() + (t_start + q0) * dm.dsa_topk, idx_scores_.get(), scores_ld, qb,
                                     pos0 + t_start + q0, dm.idx_heads, dm.idx_dim, dm.dsa_topk, 1.0f, act, stream_,
                                     tws, bt, page_stride);
@@ -1021,7 +1055,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         topk_ptr = idx_topk_.get();
     }
 
-    // 3. Sparse / Dense MQA Attention + Wo
+    // The top-k table and split workspace are reused in stream order.
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dm.head_dim));
     float *sws = (T <= 8 && (pos0 + 1) >= 32) ? dsa_split_ws_.get() : nullptr;
     if (use_kv8) {
@@ -1030,8 +1064,8 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
         kv.capacity = runtime::kKvPageSize;
         kv.W = kv_dim;
         kv.tail_in = st.kv8_tail[static_cast<size_t>(dsa_layer_idx)].get();
-        kv.k_new = dsa_qkv_.get() + static_cast<size_t>(q_dim) * elem_bytes_;
-        kv.v_new = dsa_qkv_.get() + static_cast<size_t>(q_dim + kv_dim) * elem_bytes_;
+        kv.k_new = qkv + static_cast<size_t>(q_dim) * elem_bytes_;
+        kv.v_new = qkv + static_cast<size_t>(q_dim + kv_dim) * elem_bytes_;
         kv.new_ts = q_dim + 2 * kv_dim;
         kv.pos0 = pos0;
         kv.block_table = bt;
@@ -1047,7 +1081,7 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
             kv.staged_v = v_stage;
             kv.staged_rows = exact_rows;
         }
-        dsa_mqa_attention_kv8(dsa_q_.get(), kv, topk_ptr, dsa_ao_.get(), T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
+        dsa_mqa_attention_kv8(q, kv, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim, dm.dsa_topk,
                               attn_scale, act, stream_, sws);
         if (!save_verify) {
             std::swap(st.kv8_tail[static_cast<size_t>(dsa_layer_idx)],
@@ -1056,18 +1090,9 @@ bool Mistral5Session::run_dsa_block(const Mistral5Model::Block &b, int dsa_layer
     } else {
         uint8_t *k_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_k_base(dsa_layer_idx) : kv_pool_->mtp_k_base();
         uint8_t *v_cache = (dsa_layer_idx >= 0) ? kv_pool_->attn_v_base(dsa_layer_idx) : kv_pool_->mtp_v_base();
-        dsa_mqa_attention(dsa_q_.get(), k_cache, v_cache, topk_ptr, dsa_ao_.get(), T, pos0, dm.n_heads, dm.head_dim,
+        dsa_mqa_attention(q, k_cache, v_cache, topk_ptr, ao, T, pos0, dm.n_heads, dm.head_dim,
                           dm.dsa_topk, attn_scale, act, stream_, sws, bt, page_stride);
     }
-    if (b.attn_wo.bits == 10 && T <= 16) {
-        ht4_sc_.ensure_x(T * b.attn_wo.ht4.K);
-        ht4_sc_.ensure_y(T * b.attn_wo.ht4.N);
-        fwht128_in_f16(dsa_ao_.get(), b.attn_wo.ht4.su, ht4_sc_.x_f16, T, b.attn_wo.ht4.K, act, stream_);
-        linear_ht4_raw(ht4_sc_.x_f16, b.attn_wo.ht4, ht4_sc_.y_f32, T, stream_);
-        return true;
-    }
-    run_linear(dsa_ao_.get(), b.attn_wo, out, T, act);
-    return false;
 }
 
 void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out,
@@ -1134,20 +1159,17 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
     }
 }
 
-void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0, bool save_verify) {
+void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool save_verify) {
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const Mistral5BlockInfo &bi = dm.blocks[static_cast<size_t>(b_idx)];
     const Mistral5Model::Block &b = model_.block(b_idx);
-    SeqState &st = seqs_[static_cast<size_t>(seq)];
 
     // 1. Mixer
     bool mixer_y_rot_ready = false;
     const float *mixer_sv = nullptr;
     if (bi.mixer == 'M') {
         const size_t g = static_cast<size_t>(bi.state_idx);
-        const GdpState &gs_in = st.gdp[g];
-        GdpState &gs_out = save_verify ? st.gdp_spare[g] : st.gdp[g];
         const int64_t gdp_c = dm.gdp_conv_c(), gdp_o = dm.gdp_o_dim();
         void *proj_dst = (save_verify && T > 1) ? verify_gdp_proj_[g].get() : gdp_proj_.get();
         void *db_dst = (save_verify && T > 1) ? verify_gdp_db_[g].get() : gdp_db_.get();
@@ -1190,6 +1212,11 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
         fs.in_ts = gdp_c + gdp_o;
         fs.db_ts = dm.gdp_hv + dm.gdp_hv * dm.gdp_nh;
         if (T >= 32) {
+            // Large chunks are single-sequence prefill.
+            SeqState &st = seqs_[runs.front().seq];
+            const int64_t pos0 = runs.front().pos;
+            const GdpState &gs_in = st.gdp[g];
+            GdpState &gs_out = st.gdp[g];
             if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
                 gdp_fused_scan(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
                                b.gdp_A_log, b.gdp_dt_bias, gs_in.s.get(), gs_out.s.get(), nullptr, gdp_normed_.get(),
@@ -1207,18 +1234,30 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                 run_linear(gdp_normed_.get(), b.gdp_wo, mixer_out_.get(), T, act);
             }
         } else {
-            if (b.gdp_in_proj.bits == 10 && T <= 16 && (fs.in_ts % 128) == 0) {
-                gdp_front_from_ht4(ht4_sc_.y_f32, b.gdp_in_proj.ht4.sv, proj_dst, db_dst, fs, b.gdp_conv1d,
-                                   gs_in.conv.get(), gs_out.conv.get(), pos0 == 0, b.gdp_A_log, b.gdp_dt_bias,
-                                   gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_,
-                                   save_verify && T > 1);
-            } else {
-                gdp_front(proj_dst, db_dst, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), pos0 == 0,
-                          b.gdp_A_log, b.gdp_dt_bias, gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), act, stream_);
+            // Only recurrence is sequence-local. The packed input, gate and output projections stay shared.
+            for (const auto &r : runs) {
+                SeqState &st = seqs_[r.seq];
+                const GdpState &gs_in = st.gdp[g];
+                GdpState &gs_out = save_verify ? st.gdp_spare[g] : st.gdp[g];
+                fs.T = r.rows;
+                const size_t off = static_cast<size_t>(r.first) * elem_bytes_;
+                auto *proj = static_cast<uint8_t *>(proj_dst) + off * fs.in_ts;
+                const auto *db = static_cast<const uint8_t *>(db_dst) + off * fs.db_ts;
+                auto *qkv = gdp_qkv_.get() + off * gdp_c;
+                auto *beta = gdp_beta_.get() + r.first * dm.gdp_hv * dm.gdp_nh;
+                auto *gate = gdp_g_.get() + r.first * dm.gdp_hv;
+                if (b.gdp_in_proj.bits == 10 && T <= 16 && (fs.in_ts % 128) == 0) {
+                    gdp_front_from_ht4(ht4_sc_.y_f32 + r.first * fs.in_ts, b.gdp_in_proj.ht4.sv, proj, db, fs,
+                                       b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), r.pos == 0, b.gdp_A_log,
+                                       b.gdp_dt_bias, qkv, beta, gate, act, stream_, save_verify && r.rows > 1);
+                } else {
+                    gdp_front(proj, db, fs, b.gdp_conv1d, gs_in.conv.get(), gs_out.conv.get(), r.pos == 0,
+                              b.gdp_A_log, b.gdp_dt_bias, qkv, beta, gate, act, stream_);
+                }
+                gdp_delta_rule(qkv, beta, gate, r.rows, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv, dm.gdp_nh,
+                               gs_in.s.get(), gs_out.s.get(), r.pos == 0, gdp_out_.get() + off * gdp_o, act, stream_,
+                               GdpPath::PerToken);
             }
-            gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), T, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv, dm.gdp_dv,
-                           dm.gdp_nh, gs_in.s.get(), gs_out.s.get(), pos0 == 0, gdp_out_.get(), act, stream_,
-                           GdpPath::PerToken);
             if (b.gdp_wo.bits == 10 && T <= 16 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
                 ht4_sc_.ensure_x(T * b.gdp_wo.ht4.K);
                 ht4_sc_.ensure_y(T * b.gdp_wo.ht4.N);
@@ -1250,7 +1289,7 @@ void Mistral5Session::run_block(int seq, int64_t b_idx, int64_t T, int64_t pos0,
                                        dm.norm_eps, act, stream_, sc_read, sc_norm, sc_out);
         }
         mixer_y_rot_ready =
-            run_dsa_block(b, bi.state_idx, st, x_buf_.get(), mixer_out_.get(), T, pos0, x_rot_ready, save_verify);
+            run_dsa_block(b, bi.state_idx, runs, x_buf_.get(), mixer_out_.get(), T, x_rot_ready, save_verify);
         if (mixer_y_rot_ready) mixer_sv = b.attn_wo.ht4.sv;
     }
 
@@ -1374,26 +1413,34 @@ std::vector<std::vector<float>> Mistral5Session::forward_last_residuals(const st
 }
 
 std::vector<float> Mistral5Session::forward_verify(const std::vector<int32_t> &ids, int64_t n_logits, int seq) {
-    SeqState &st = seqs_.at(static_cast<size_t>(seq));
-    STRIX_CHECK(!st.verify_pending, "Mistral5Session::forward_verify: already pending on seq ", seq);
-    STRIX_CHECK(static_cast<int64_t>(ids.size()) <= kMaxVerifyRows, "Mistral5Session::forward_verify: T=", ids.size(),
-                " > ", kMaxVerifyRows);
-    if (use_mtp_) {
-        STRIX_HIP_CHECK(hipMemcpyAsync(st.verify_prev_h.get(), st.last_h.get(), st.last_h.size(),
-                                       hipMemcpyDeviceToDevice, stream_),
-                        "verify save last_h");
-    }
-    st.verify_pos0 = st.pos;
-    st.verify_T = static_cast<int64_t>(ids.size());
-    st.verify_ids = ids;
-    st.verify_pending = true;
+    STRIX_CHECK(static_cast<int64_t>(ids.size()) <= kMaxVerifyRows, "Mistral5Session::forward_verify: too many rows");
     return forward_impl(ids, n_logits, seq, /*save_verify=*/true);
 }
 
+std::vector<float> Mistral5Session::forward_batch_verify(std::span<const BatchRun> runs) {
+    STRIX_CHECK(!runs.empty() && runs.size() <= seqs_.size(), "Mistral5Session: invalid verify batch");
+    std::array<Segment, kMaxVerifyRows> segments;
+    std::vector<int32_t> ids;
+    ids.reserve(kMaxVerifyRows);
+    size_t count = 0;
+    for (const auto &r : runs) {
+        STRIX_CHECK(!r.ids.empty() && ids.size() + r.ids.size() <= kMaxVerifyRows, "invalid packed verify size");
+        const auto &st = seqs_.at(static_cast<size_t>(r.seq));
+        STRIX_CHECK(std::none_of(segments.begin(), segments.begin() + count,
+                                 [&](const Segment &s) { return s.seq == r.seq; }), "duplicate verify sequence");
+        segments[count++] = {r.seq, static_cast<int64_t>(ids.size()), static_cast<int64_t>(r.ids.size()), st.pos};
+        ids.insert(ids.end(), r.ids.begin(), r.ids.end());
+    }
+    return forward_impl(ids, static_cast<int64_t>(ids.size()), runs.front().seq, true, nullptr, nullptr,
+                        {segments.data(), count});
+}
+
 void Mistral5Session::keep_verify(int seq, int64_t rows) {
-    SeqState &st = seqs_.at(static_cast<size_t>(seq));
-    STRIX_CHECK(st.verify_pending, "Mistral5Session::keep_verify: no verify pending on seq ", seq);
-    STRIX_CHECK(rows >= 1 && rows <= st.verify_T, "Mistral5Session::keep_verify: invalid rows=", rows);
+    const KeepRun run{seq, rows, false};
+    keep_verify_batch({&run, 1});
+}
+
+void Mistral5Session::resolve_verify(SeqState &st, int64_t rows) {
     if (rows == st.verify_T) {
         std::swap(st.gdp, st.gdp_spare);
         if (kv_q8_) std::swap(st.kv8_tail, st.kv8_tail_spare);
@@ -1421,7 +1468,9 @@ void Mistral5Session::keep_verify(int seq, int64_t rows) {
                 }
             }
             const Mistral5Model::Block &b = model_.block(blk_i);
-            gdp_front(verify_gdp_proj_[g].get(), verify_gdp_db_[g].get(), fs, b.gdp_conv1d, st.gdp[g].conv.get(),
+            const auto off = static_cast<size_t>(st.verify_row) * elem_bytes_;
+            gdp_front(verify_gdp_proj_[g].get() + off * in_ts, verify_gdp_db_[g].get() + off * db_ts,
+                      fs, b.gdp_conv1d, st.gdp[g].conv.get(),
                       st.gdp[g].conv.get(), st.verify_pos0 == 0, b.gdp_A_log, b.gdp_dt_bias, gdp_qkv_.get(),
                       gdp_beta_.get(), gdp_g_.get(), act, stream_);
             gdp_delta_rule(gdp_qkv_.get(), gdp_beta_.get(), gdp_g_.get(), rows, dm.gdp_hk, dm.gdp_dk, dm.gdp_hv,
@@ -1431,7 +1480,7 @@ void Mistral5Session::keep_verify(int seq, int64_t rows) {
         if (kv_q8_) {
             const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
             for (int d = 0; d < dm.n_dsa; ++d) {
-                const void *k_new = verify_dsa_kv_[static_cast<size_t>(d)].get();
+                const void *k_new = verify_dsa_kv_[d].get() + st.verify_row * 2 * dm.kv_dim() * elem_bytes_;
                 const void *v_new = k_new ? static_cast<const uint8_t *>(k_new) +
                                                 static_cast<size_t>(dm.kv_dim()) * elem_bytes_
                                           : nullptr;
@@ -1442,111 +1491,93 @@ void Mistral5Session::keep_verify(int seq, int64_t rows) {
             }
             std::swap(st.kv8_tail, st.kv8_tail_spare);
         }
-        if (use_mtp_) {
-            STRIX_HIP_CHECK(hipMemcpyAsync(st.last_h.get(),
-                                           verify_h_post_.get() + static_cast<size_t>(rows - 1) * dm.d * elem_bytes_,
-                                           static_cast<size_t>(dm.d) * elem_bytes_, hipMemcpyDeviceToDevice, stream_),
-                            "keep_verify restore last_h");
-            st.mtp_pos = st.verify_pos0 + rows - 1;
-        }
         st.pos = st.verify_pos0 + rows;
-        truncate_rows(st, st.pos);
     }
-    if (rows == st.verify_T) truncate_rows(st, st.pos);
+    truncate_rows(st, st.pos);
     if (use_mtp_) {
-        const auto &dm = model_.dims();
-        const Act act = model_.act();
-        // Catch up MTP KV + indexer caches for accepted prefix [0..rows-1] only.
-        // Skip pair 0 if run_mtp_body(step=0) already populated (verify_prev_h, verify_ids[0]) at verify_pos0 - 1.
-        const bool skip0 = (st.verify_pos0 > 0 && st.mtp_step0_pos == st.verify_pos0 - 1 &&
-                            !st.verify_ids.empty() && st.mtp_step0_tok == st.verify_ids[0]);
-        const int64_t start_pair = (st.verify_pos0 == 0) ? 0 : (skip0 ? 1 : 0);
-        const int64_t n_pairs = (st.verify_pos0 == 0) ? (rows - 1) : (rows - start_pair);
-        const int64_t mtp_pos0 = (st.verify_pos0 == 0) ? 0 : (st.verify_pos0 - 1 + start_pair);
-        if (n_pairs > 0) {
-            const auto &mtp = model_.mtp();
-            const int64_t mc = std::min<int64_t>(max_chunk_, 512);
-            const QWeightView kv_proj = slice_rows(mtp.block.attn_qkv, dm.q_dim(), 2 * dm.kv_dim());
-            const int32_t *bt = st.dev_block_table.get();
-            const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
-            uint8_t *mtp_k = kv_pool_->mtp_k_base();
-            uint8_t *mtp_v = kv_pool_->mtp_v_base();
-            uint8_t *mtp_ki = kv_pool_->mtp_bk_base();
-            for (int64_t off = 0; off < n_pairs; off += mc) {
-                const int64_t cn = std::min(mc, n_pairs - off);
-                const int64_t id_start = ((st.verify_pos0 == 0) ? 1 : start_pair) + off;
-                if (cn == 1) {
-                    const int32_t tok = st.verify_ids[static_cast<size_t>(id_start)];
-                    if (model_.embed_is_q8()) {
-                        embedding_lookup_scalar(tok, model_.embed_q8(), mtp_emb_batch_.get(), act, emb_err_.get(),
-                                                stream_);
-                    } else {
-                        embedding_lookup_scalar(tok, model_.embed(), dm.vocab, dm.d, mtp_emb_batch_.get(), act,
-                                                emb_err_.get(), stream_);
-                    }
-                } else {
-                    EmbIds16 eids{};
-                    for (int64_t t = 0; t < cn; ++t) eids.v[t] = st.verify_ids[static_cast<size_t>(id_start + t)];
-                    if (model_.embed_is_q8()) {
-                        embedding_lookup_ids16(eids, cn, model_.embed_q8(), mtp_emb_batch_.get(), act, emb_err_.get(),
-                                               stream_);
-                    } else {
-                        embedding_lookup_ids16(eids, cn, model_.embed(), dm.vocab, dm.d, mtp_emb_batch_.get(), act,
-                                               emb_err_.get(), stream_);
-                    }
-                }
-                if (st.verify_pos0 > 0 && start_pair == 0 && off == 0) {
-                    STRIX_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get(), st.verify_prev_h.get(),
-                                                   static_cast<size_t>(dm.d) * elem_bytes_, hipMemcpyDeviceToDevice,
-                                                   stream_),
-                                    "keep_verify mtp prev last_h");
-                    if (cn > 1) {
-                        STRIX_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + static_cast<size_t>(dm.d) * elem_bytes_,
-                                                       verify_h_post_.get(),
-                                                       static_cast<size_t>((cn - 1) * dm.d) * elem_bytes_,
-                                                       hipMemcpyDeviceToDevice, stream_),
-                                        "keep_verify mtp h_post");
-                    }
-                } else {
-                    const int64_t h_start = (st.verify_pos0 == 0) ? off : (start_pair + off - 1);
-                    STRIX_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get(),
-                                                   verify_h_post_.get() + static_cast<size_t>(h_start * dm.d) * elem_bytes_,
-                                                   static_cast<size_t>(cn * dm.d) * elem_bytes_,
-                                                   hipMemcpyDeviceToDevice, stream_),
-                                    "keep_verify mtp h_post");
-                }
-                rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_h_batch_.get(), mtp.mtp_norm_h,
-                                    mtp_cat_batch_.get(), cn, dm.d, dm.norm_eps, act, stream_);
-                run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), cn, act);
-                rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), cn, dm.d, dm.norm_eps,
-                                 act, stream_);
-                run_linear(mtp_h_batch_.get(), kv_proj, dsa_qkv_.get(), cn, act);
-                split_dsa_qkv_and_cache(dsa_qkv_.get(), nullptr, mtp_k, mtp_v, cn, mtp_pos0 + off, /*q_dim=*/0,
-                                        dm.kv_dim(), act, stream_, bt, page_stride);
-                if (cn >= 16 && (dm.d % 64) == 0) {
-                    linear_bf16w_wmma(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), cn, dm.idx_dim, dm.d, act,
-                                      act, stream_);
-                } else {
-                    linear_bf16w(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), cn, dm.idx_dim, dm.d, act, act,
-                                 stream_);
-                }
-                layernorm_f32(idx_k_.get(), mtp.block.idx_k_norm_w, mtp.block.idx_k_norm_b, idx_k_.get(), cn,
-                              dm.idx_dim, dm.dsa_norm_eps, act, act, stream_);
-                copy_k_idx(idx_k_.get(), mtp_ki, cn, mtp_pos0 + off, dm.idx_dim, act, stream_, bt, page_stride);
-            }
-        }
-        if (rows == st.verify_T) {
-            STRIX_HIP_CHECK(hipMemcpyAsync(st.last_h.get(),
-                                           verify_h_post_.get() + static_cast<size_t>(rows - 1) * dm.d * elem_bytes_,
-                                           static_cast<size_t>(dm.d) * elem_bytes_, hipMemcpyDeviceToDevice, stream_),
-                            "keep_verify full last_h");
-            st.mtp_pos = st.pos - 1;
-        }
+        const size_t stride = st.last_h.size();
+        STRIX_HIP_CHECK(hipMemcpyAsync(st.last_h.get(), verify_h_post_.get() + (st.verify_row + rows - 1) * stride,
+                                       stride, hipMemcpyDeviceToDevice, stream_), "keep_verify last_h");
+        st.mtp_pos = st.pos - 1;
     }
-    st.mtp_step0_pos = -1;
-    st.mtp_step0_tok = -1;
-    st.verify_ids.clear();
-    st.verify_pending = false;
+}
+
+void Mistral5Session::keep_verify_batch(std::span<const KeepRun> runs) {
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const auto &r = runs[i];
+        const auto &st = seqs_.at(static_cast<size_t>(r.seq));
+        STRIX_CHECK(st.verify_pending && (r.drop || (r.rows > 0 && r.rows <= st.verify_T)),
+                    "Mistral5Session: invalid verify resolution for seq ", r.seq);
+        for (size_t j = 0; j < i; ++j) STRIX_CHECK(runs[j].seq != r.seq, "duplicate verify resolution");
+    }
+    for (const auto &r : runs) {
+        if (r.drop) drop_verify(r.seq);
+        else resolve_verify(seqs_[r.seq], r.rows);
+    }
+    if (use_mtp_) catch_up_mtp(runs);
+    for (const auto &r : runs) {
+        auto &st = seqs_[r.seq];
+        st.mtp_step0_pos = -1;
+        st.mtp_step0_tok = -1;
+        st.verify_ids.clear();
+        st.verify_pending = false;
+    }
+}
+
+void Mistral5Session::catch_up_mtp(std::span<const KeepRun> runs) {
+    const auto &dm = model_.dims();
+    const auto &mtp = model_.mtp();
+    const Act act = model_.act();
+    const size_t stride = dm.d * elem_bytes_;
+    std::array<Segment, kMaxVerifyRows> pairs;
+    int64_t n = 0, count = 0;
+    EmbIds16 ids{};
+    for (const auto &r : runs) {
+        if (r.drop) continue;
+        const auto &st = seqs_[r.seq];
+        // Pair each newly accepted token with its predecessor's hidden state. Draft step zero may have
+        // already installed the first pair. A sequence starting at position zero has no predecessor.
+        const bool skip = st.verify_pos0 == 0 || (st.mtp_step0_pos == st.verify_pos0 - 1 &&
+                                                   st.mtp_step0_tok == st.verify_ids.front());
+        const int64_t first = skip ? 1 : 0;
+        const int64_t rows = r.rows - first;
+        if (!rows) continue;
+        pairs[count++] = {r.seq, n, rows, st.verify_pos0 + first - 1};
+        if (!skip) {
+            STRIX_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + n * stride, st.verify_prev_h.get(), stride,
+                                           hipMemcpyDeviceToDevice, stream_), "keep_verify previous hidden state");
+        }
+        if (r.rows > 1) {
+            STRIX_HIP_CHECK(hipMemcpyAsync(mtp_h_batch_.get() + (n + 1 - first) * stride,
+                                           verify_h_post_.get() + st.verify_row * stride, (r.rows - 1) * stride,
+                                           hipMemcpyDeviceToDevice, stream_), "keep_verify accepted hidden states");
+        }
+        for (int64_t j = first; j < r.rows; ++j) ids.v[n++] = st.verify_ids[j];
+    }
+    if (!n) return;
+    if (model_.embed_is_q8())
+        embedding_lookup_ids16(ids, n, model_.embed_q8(), mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+    else
+        embedding_lookup_ids16(ids, n, model_.embed(), dm.vocab, dm.d, mtp_emb_batch_.get(), act, emb_err_.get(), stream_);
+    rmsnorm_pair_concat(mtp_emb_batch_.get(), mtp.mtp_norm_e, mtp_h_batch_.get(), mtp.mtp_norm_h,
+                        mtp_cat_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
+    run_linear(mtp_cat_batch_.get(), mtp.mtp_linear, mtp_h_batch_.get(), n, act);
+    rmsnorm_standard(mtp_h_batch_.get(), mtp.block.attn_norm, mtp_h_batch_.get(), n, dm.d, dm.norm_eps, act, stream_);
+    const QWeightView kv_proj = slice_rows(mtp.block.attn_qkv, dm.q_dim(), 2 * dm.kv_dim());
+    run_linear(mtp_h_batch_.get(), kv_proj, dsa_qkv_.get(), n, act);
+    linear_bf16w(mtp_h_batch_.get(), mtp.block.idx_wk, idx_k_.get(), n, dm.idx_dim, dm.d, act, act, stream_);
+    layernorm_f32(idx_k_.get(), mtp.block.idx_k_norm_w, mtp.block.idx_k_norm_b, idx_k_.get(), n,
+                  dm.idx_dim, dm.dsa_norm_eps, act, act, stream_);
+    const int64_t page_stride = static_cast<int64_t>(kv_pool_->page_bytes());
+    for (int64_t i = 0; i < count; ++i) {
+        const auto &p = pairs[i];
+        const auto *bt = seqs_[p.seq].dev_block_table.get();
+        const size_t off = p.first * elem_bytes_;
+        split_dsa_qkv_and_cache(dsa_qkv_.get() + off * 2 * dm.kv_dim(), nullptr, kv_pool_->mtp_k_base(),
+                                kv_pool_->mtp_v_base(), p.rows, p.pos, 0, dm.kv_dim(), act, stream_, bt, page_stride);
+        copy_k_idx(idx_k_.get() + off * dm.idx_dim, kv_pool_->mtp_bk_base(), p.rows, p.pos, dm.idx_dim, act,
+                   stream_, bt, page_stride);
+    }
 }
 
 void Mistral5Session::drop_verify(int seq) {
@@ -1569,19 +1600,42 @@ void Mistral5Session::drop_verify(int seq) {
 
 std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids, int64_t n_logits, int seq,
                                                  bool save_verify, const ImageInput *image,
-                                                 std::vector<std::vector<float>> *out_block_residuals) {
+                                                 std::vector<std::vector<float>> *out_block_residuals, Segments runs) {
     const int64_t T = static_cast<int64_t>(ids.size());
     SeqState &st = seqs_.at(static_cast<size_t>(seq));
     STRIX_CHECK(T > 0 && T <= max_chunk_, "Mistral5Session::forward: invalid T=", T);
-    STRIX_CHECK(st.pos + T <= cap_, "Mistral5Session::forward: capacity exceeded");
     STRIX_CHECK(n_logits >= 0 && n_logits <= T, "Mistral5Session::forward: invalid n_logits");
 
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const int64_t pos0 = st.pos;
-    int64_t write_start = (use_mtp_ && pos0 > 0) ? (pos0 - 1) : pos0;
-    if (kv_q8_) write_start = std::min(write_start, (pos0 / kKv8Group) * kKv8Group);
-    ensure_rows_for_write(st, write_start, pos0 + T);
+    const Segment single{seq, 0, T, pos0};
+    if (runs.empty()) runs = {&single, 1};
+    // The arbiter resolves the entire previous batch before reusing its rollback storage.
+    if (save_verify) {
+        STRIX_CHECK(std::none_of(seqs_.begin(), seqs_.end(), [](const SeqState &s) { return s.verify_pending; }),
+                    "Mistral5Session: previous verify unresolved");
+    }
+    for (const auto &r : runs) {
+        STRIX_CHECK(r.pos + r.rows <= cap_, "Mistral5Session::forward: capacity exceeded");
+        int64_t start = (use_mtp_ && r.pos > 0) ? r.pos - 1 : r.pos;
+        if (kv_q8_) start = std::min(start, (r.pos / kKv8Group) * kKv8Group);
+        ensure_rows_for_write(seqs_[r.seq], start, r.pos + r.rows);
+    }
+    if (save_verify) {
+        for (const auto &r : runs) {
+            auto &state = seqs_[r.seq];
+            if (use_mtp_) {
+                STRIX_HIP_CHECK(hipMemcpyAsync(state.verify_prev_h.get(), state.last_h.get(), state.last_h.size(),
+                                               hipMemcpyDeviceToDevice, stream_), "verify save last_h");
+            }
+            state.verify_pos0 = r.pos;
+            state.verify_T = r.rows;
+            state.verify_row = r.first;
+            state.verify_ids.assign(ids.begin() + r.first, ids.begin() + r.first + r.rows);
+            state.verify_pending = true;
+        }
+    }
 
     const bool need_ids_dev = (T > 16);
     if (need_ids_dev) {
@@ -1661,7 +1715,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
         out_block_residuals->reserve(static_cast<size_t>(dm.n_blocks));
     }
     for (int64_t i = 0; i < dm.n_blocks; ++i) {
-        run_block(seq, i, T, pos0, save_verify);
+        run_block(runs, i, T, save_verify);
         if (out_block_residuals) {
             std::vector<uint16_t> host_s(static_cast<size_t>(dm.num_res * dm.d));
             const size_t last_off = static_cast<size_t>((T - 1) * dm.num_res * dm.d) * elem_bytes_;
@@ -1681,7 +1735,7 @@ std::vector<float> Mistral5Session::forward_impl(const std::vector<int32_t> &ids
         }
     }
 
-    st.pos += T;
+    for (const auto &r : runs) seqs_[r.seq].pos += r.rows;
     std::vector<float> out_logits;
     const bool do_cands = want_cands_ && n_logits > 0;
     const int64_t cands_n_valid = cand_n_valid_;
@@ -1908,43 +1962,79 @@ void Mistral5Session::run_embedding_lookup(const int32_t *ids, int64_t n, void *
 }
 
 void Mistral5Session::run_mtp_body(int seq, int32_t token_id, int64_t step) {
-    STRIX_CHECK(use_mtp_, "Mistral5Session::run_mtp_body: MTP is disabled or model has no MTP head");
+    const MtpDraftRun run{seq, token_id, step, 1.0f, 0};
+    run_mtp_batch({&run, 1});
+}
+
+void Mistral5Session::run_mtp_batch(std::span<const MtpDraftRun> runs) {
+    const auto n = static_cast<int64_t>(runs.size());
+    STRIX_CHECK(use_mtp_ && n > 0 && n <= std::min(max_chunk_, kMaxVerifyRows), "invalid Mistral 5 MTP batch");
     const auto &dm = model_.dims();
     const Act act = model_.act();
     const auto &mtp = model_.mtp();
-    SeqState &st = seqs_.at(static_cast<size_t>(seq));
-    const int64_t pos0 = st.mtp_pos + step;
-    STRIX_CHECK(pos0 < cap_, "Mistral5Session::run_mtp_body: capacity exceeded");
-    ensure_rows_for_write(st, pos0, pos0 + 1);
+    const size_t stride = dm.d * elem_bytes_;
+    std::array<Segment, kMaxVerifyRows> segments;
+    EmbIds16 ids{};
+    auto *emb = mtp_emb_batch_.get();
+    auto *h = mtp_h_batch_.get();
+    auto *cat = mtp_cat_batch_.get();
+    const auto *h_src = h;
+    auto *chain = emb;
+    for (int64_t i = 0; i < n; ++i) {
+        const auto &r = runs[i];
+        for (int64_t j = 0; j < i; ++j) STRIX_CHECK(runs[j].seq != r.seq, "duplicate MTP sequence");
+        auto &st = seqs_.at(static_cast<size_t>(r.seq));
+        STRIX_CHECK(r.step >= 0 && r.step < cap_ - st.mtp_pos, "Mistral5Session: invalid MTP position");
+        const int64_t pos = st.mtp_pos + r.step;
+        ensure_rows_for_write(st, pos, pos + 1);
+        segments[i] = {r.seq, i, 1, pos};
+        ids.v[i] = r.token_id;
+        const auto *src = r.step == 0 ? st.last_h.get() : st.mtp_chain_h.get();
+        if (n == 1) {
+            h_src = src;
+            chain = st.mtp_chain_h.get();
+        } else {
+            STRIX_HIP_CHECK(hipMemcpyAsync(h + i * stride, src, stride, hipMemcpyDeviceToDevice, stream_),
+                            "gather MTP hidden states");
+        }
+    }
 
-    const void *h_src = (step == 0) ? st.last_h.get() : st.mtp_chain_h.get();
-    if (model_.embed_is_q8()) {
-        embedding_lookup_scalar(token_id, model_.embed_q8(), mtp_emb_.get(), act, emb_err_.get(), stream_);
+    if (n == 1) {
+        if (model_.embed_is_q8())
+            embedding_lookup_scalar(ids.v[0], model_.embed_q8(), emb, act, emb_err_.get(), stream_);
+        else
+            embedding_lookup_scalar(ids.v[0], model_.embed(), dm.vocab, dm.d, emb, act, emb_err_.get(), stream_);
     } else {
-        embedding_lookup_scalar(token_id, model_.embed(), dm.vocab, dm.d, mtp_emb_.get(), act, emb_err_.get(), stream_);
+        // Drafting can be the first call after importing a snapshot. The vector lookup uses atomicMin.
+        reset_embedding_error(emb_err_.get(), stream_);
+        if (model_.embed_is_q8())
+            embedding_lookup_ids16(ids, n, model_.embed_q8(), emb, act, emb_err_.get(), stream_);
+        else
+            embedding_lookup_ids16(ids, n, model_.embed(), dm.vocab, dm.d, emb, act, emb_err_.get(), stream_);
     }
 
-    // Empirically verified order: [e, h]
-    rmsnorm_pair_concat(mtp_emb_.get(), mtp.mtp_norm_e, h_src, mtp.mtp_norm_h, mtp_cat_.get(), 1, dm.d, dm.norm_eps,
-                        act, stream_);
-    run_linear(mtp_cat_.get(), mtp.mtp_linear, mtp_h_.get(), 1, act);
-
-    // Empirically verified shortcut_moe_pre_norm runs BEFORE attention residual add
-    rmsnorm_dual(mtp_h_.get(), mtp.block.moe_shortcut_pre_norm, mtp.block.attn_norm, s_in_buf_.get(), x_buf_.get(), 1,
+    rmsnorm_pair_concat(emb, mtp.mtp_norm_e, h_src, mtp.mtp_norm_h, cat, n, dm.d, dm.norm_eps, act, stream_);
+    run_linear(cat, mtp.mtp_linear, h, n, act);
+    // The MoE shortcut reads the residual before the attention add.
+    rmsnorm_dual(h, mtp.block.moe_shortcut_pre_norm, mtp.block.attn_norm, s_in_buf_.get(), x_buf_.get(), n,
                  dm.d, dm.norm_eps, act, stream_);
-    const bool mixer_rot = run_dsa_block(mtp.block, -1, st, x_buf_.get(), mixer_out_.get(), 1, pos0);
-    if (mixer_rot) {
-        fwht128_out(ht4_sc_.y_f32, mtp.block.attn_wo.ht4.sv, mixer_out_.get(), 1, dm.d, act, stream_);
+    if (run_dsa_block(mtp.block, -1, {segments.data(), runs.size()}, x_buf_.get(), mixer_out_.get(), n)) {
+        fwht128_out(ht4_sc_.y_f32, mtp.block.attn_wo.ht4.sv, mixer_out_.get(), n, dm.d, act, stream_);
     }
-    residual_add_rmsnorm_inplace(mtp_h_.get(), mixer_out_.get(), mtp.block.ffn_norm, x_buf_.get(), 1, dm.d,
-                                 dm.norm_eps, act, stream_);
-
-    run_moe_ffn(mtp.block, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), 1);
-    residual_add3_rmsnorm_dup(ffn_out_.get(), routed_out_.get(), mtp_h_.get(), mtp.mtp_norm, x_buf_.get(),
-                              st.mtp_chain_h.get(), 1, dm.d, dm.norm_eps, act, stream_);
-    if (step == 0) {
-        st.mtp_step0_pos = pos0;
-        st.mtp_step0_tok = token_id;
+    residual_add_rmsnorm_inplace(h, mixer_out_.get(), mtp.block.ffn_norm, x_buf_.get(), n, dm.d, dm.norm_eps, act, stream_);
+    run_moe_ffn(mtp.block, s_in_buf_.get(), x_buf_.get(), ffn_out_.get(), n);
+    residual_add3_rmsnorm_dup(ffn_out_.get(), routed_out_.get(), h, mtp.mtp_norm, x_buf_.get(), chain, n, dm.d,
+                              dm.norm_eps, act, stream_);
+    for (int64_t i = 0; i < n; ++i) {
+        auto &st = seqs_[runs[i].seq];
+        if (n > 1) {
+            STRIX_HIP_CHECK(hipMemcpyAsync(st.mtp_chain_h.get(), chain + i * stride, stride, hipMemcpyDeviceToDevice,
+                                           stream_), "scatter MTP hidden states");
+        }
+        if (runs[i].step == 0) {
+            st.mtp_step0_pos = segments[i].pos;
+            st.mtp_step0_tok = runs[i].token_id;
+        }
     }
 }
 
@@ -1966,101 +2056,112 @@ std::vector<float> Mistral5Session::forward_mtp(int32_t token_id, int64_t step, 
 }
 
 Mistral5Session::MtpTop2 Mistral5Session::forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T) {
-    const auto &dm = model_.dims();
-    const Act act = model_.act();
-    run_mtp_body(seq, token_id, step);
-
-    const float eff_inv_T = (inv_T > 0.0f && std::isfinite(inv_T)) ? inv_T : 1.0f;
-    if (model_.has_draft_head_2s() && act == Act::BF16) {
-        const auto &h = model_.draft_head_2s();
-        ensure_draft2s_ws(kMaxVerifyRows, h.V, h.R, h.cap);
-        STRIX_HIP_CHECK(hipMemcpyAsync(inv_T_dev_.get(), &eff_inv_T, sizeof(float), hipMemcpyHostToDevice, stream_),
-                        "inv_T h2d");
-        Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), model_.lm_head().q8,
-                             h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
-        draft2s_forward(x_buf_.get(), params, 1, h.V, inv_T_dev_.get(), zero_err_.get(), zero_err_.get(),
-                        zero_err_.get(), emb_err_.get(), nullptr, nullptr, mtp_pick_dev_.get(), draft2s_ws_.get(),
-                        draft2s_ws_bytes_, stream_);
-    } else {
-        const QWeightView &dw = model_.draft_head();
-        run_linear(x_buf_.get(), dw, logits_buf_.get(), 1, Act::F32);
-        mtp_pick(logits_buf_.get(), dw.N(), eff_inv_T, zero_err_.get(), zero_err_.get(), zero_err_.get(),
-                 emb_err_.get(), mtp_pick_dev_.get(), stream_);
-    }
-
-    MtpPick p{};
-    STRIX_HIP_CHECK(hipMemcpyAsync(&p, mtp_pick_dev_.get(), sizeof(MtpPick), hipMemcpyDeviceToHost, stream_),
-                    "mtp_pick d2h");
-    STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "forward_mtp_top2 sync");
-    report_embedding_error(p.emb, dm.vocab);
-    int32_t best = p.best;
-    if (!model_.has_draft_head_2s() && !model_.compact_to_vocab().empty() && !p.nan) {
-        best = model_.compact_to_vocab().at(static_cast<size_t>(best));
-    }
-    return {best, p.best_v, p.second_v, p.nan != 0, p.p_top1};
+    const MtpDraftRun run{seq, token_id, step, inv_T, 0};
+    MtpTop2 result;
+    pick_mtp_batch({&run, 1}, {&result, 1}, {});
+    return result;
 }
 
 Mistral5Session::MtpCands Mistral5Session::forward_mtp_cands(int seq, int32_t token_id, int64_t step, float inv_T,
                                                              int64_t n_valid) {
-    const auto &dm = model_.dims();
-    const Act act = model_.act();
-    run_mtp_body(seq, token_id, step);
+    const MtpDraftRun run{seq, token_id, step, inv_T, n_valid};
+    MtpCands result;
+    pick_mtp_batch({&run, 1}, {}, {&result, 1});
+    return result;
+}
 
-    const float eff_inv_T = (inv_T > 0.0f && std::isfinite(inv_T)) ? inv_T : 1.0f;
-    bool used_2s = false;
-    if (model_.has_draft_head_2s() && act == Act::BF16) {
-        used_2s = true;
-        const auto &h = model_.draft_head_2s();
+std::vector<Mistral5Session::MtpTop2> Mistral5Session::forward_mtp_top2_batch(std::span<const MtpDraftRun> runs) {
+    std::vector<MtpTop2> out(runs.size());
+    pick_mtp_batch(runs, out, {});
+    return out;
+}
+
+std::vector<Mistral5Session::MtpCands> Mistral5Session::forward_mtp_cands_batch(std::span<const MtpDraftRun> runs) {
+    std::vector<MtpCands> out(runs.size());
+    pick_mtp_batch(runs, {}, out);
+    return out;
+}
+
+void Mistral5Session::pick_mtp_batch(std::span<const MtpDraftRun> runs, std::span<MtpTop2> picks,
+                                     std::span<MtpCands> cands) {
+    run_mtp_batch(runs);
+    const auto &dm = model_.dims();
+    const int64_t n = static_cast<int64_t>(runs.size());
+    const bool two_stage = model_.has_draft_head_2s() && model_.act() == Act::BF16;
+    const auto &h = model_.draft_head_2s();
+    const auto &dw = model_.draft_head();
+    const int64_t vocab = two_stage ? h.V : dw.N();
+    const bool compact = two_stage ? h.row_map.size() > 0 : !model_.compact_to_vocab().empty();
+    auto valid = [&](int64_t i) {
+        return compact || runs[i].n_valid <= 0 || cands.empty() ? vocab : std::min(vocab, runs[i].n_valid);
+    };
+    std::array<float, kMaxVerifyRows> temps;
+    for (int64_t i = 0; i < n; ++i) {
+        const float t = runs[i].inv_T;
+        temps[i] = t > 0.0f && std::isfinite(t) ? t : 1.0f;
+    }
+    if (!cands.empty()) ensure_cand_ws(n, vocab);
+    auto *cd = cands.empty() ? nullptr : reinterpret_cast<LogitCand *>(cand_dev_.get());
+    auto *nan = cd ? reinterpret_cast<uint32_t *>(cd + n * kLogitCands) : nullptr;
+    if (two_stage) {
         ensure_draft2s_ws(kMaxVerifyRows, h.V, h.R, h.cap);
-        ensure_cand_ws(1, h.V);
-        STRIX_HIP_CHECK(hipMemcpyAsync(inv_T_dev_.get(), &eff_inv_T, sizeof(float), hipMemcpyHostToDevice, stream_),
-                        "inv_T h2d");
+        STRIX_HIP_CHECK(hipMemcpyAsync(inv_T_dev_.get(), temps.data(), n * sizeof(float), hipMemcpyHostToDevice,
+                                       stream_), "MTP temperatures");
         Draft2SParams params{h.E_bf16.get(), h.P_q4.view(), model_.lm_head().q8,
                              h.row_map.size() ? h.row_map.get() : nullptr, h.R, h.V, h.M_cand, h.cap};
-        const int64_t nv = (params.row_map != nullptr || n_valid <= 0) ? h.V : std::min(h.V, n_valid);
-        auto *cd = reinterpret_cast<LogitCand *>(cand_dev_.get());
-        auto *nan_ptr = reinterpret_cast<uint32_t *>(cd + kLogitCands);
-        draft2s_forward(x_buf_.get(), params, 1, nv, inv_T_dev_.get(), zero_err_.get(), zero_err_.get(),
-                        zero_err_.get(), emb_err_.get(), cd, nan_ptr, mtp_pick_dev_.get(), draft2s_ws_.get(),
-                        draft2s_ws_bytes_, stream_);
-    } else {
-        const QWeightView &dw = model_.draft_head();
-        const int64_t nv = (!model_.compact_to_vocab().empty() || n_valid <= 0) ? dw.N() : std::min(dw.N(), n_valid);
-        ensure_cand_ws(1, nv);
-        auto *cd = reinterpret_cast<LogitCand *>(cand_dev_.get());
-        auto *nan_ptr = reinterpret_cast<uint32_t *>(cd + kLogitCands);
-        run_linear(x_buf_.get(), dw, logits_buf_.get(), 1, Act::F32);
-        mtp_pick(logits_buf_.get(), dw.N(), eff_inv_T, zero_err_.get(), zero_err_.get(), zero_err_.get(),
-                 emb_err_.get(), mtp_pick_dev_.get(), stream_);
-        logits_topk(logits_buf_.get(), 1, dw.N(), nv, cd, nan_ptr, cand_ws_.get(), cand_ws_bytes_, stream_);
-    }
-
-    MtpPick p{};
-    LogitCand cands_host[kLogitCands]{};
-    STRIX_HIP_CHECK(hipMemcpyAsync(&p, mtp_pick_dev_.get(), sizeof(MtpPick), hipMemcpyDeviceToHost, stream_),
-                    "mtp_pick d2h");
-    STRIX_HIP_CHECK(hipMemcpyAsync(cands_host, cand_dev_.get(), sizeof(cands_host), hipMemcpyDeviceToHost, stream_),
-                    "mtp_cands d2h");
-    STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "forward_mtp_cands sync");
-    report_embedding_error(p.emb, dm.vocab);
-
-    MtpCands out;
-    out.best = p.best;
-    out.best_v = p.best_v;
-    out.second_v = p.second_v;
-    out.nan = (p.nan != 0);
-    out.p_top1 = p.p_top1;
-    const bool remap = !used_2s && !model_.compact_to_vocab().empty();
-    if (remap && !out.nan) out.best = model_.compact_to_vocab().at(static_cast<size_t>(out.best));
-    for (int i = 0; i < kLogitCands; ++i) {
-        out.v[i] = cands_host[i].v;
-        int32_t cid = cands_host[i].id;
-        if (remap && cid >= 0 && cid < static_cast<int32_t>(model_.compact_to_vocab().size())) {
-            cid = model_.compact_to_vocab()[static_cast<size_t>(cid)];
+        // The shortlist kernel takes one vocabulary bound per launch.
+        for (int64_t i = 0; i < n;) {
+            int64_t end = i + 1;
+            while (end < n && valid(end) == valid(i)) ++end;
+            draft2s_forward(x_buf_.get() + i * dm.d * elem_bytes_, params, end - i, valid(i), inv_T_dev_.get() + i,
+                            zero_err_.get(), zero_err_.get(), zero_err_.get(), emb_err_.get(),
+                            cd ? cd + i * kLogitCands : nullptr, nan ? nan + i : nullptr, mtp_pick_dev_.get() + i,
+                            draft2s_ws_.get(), draft2s_ws_bytes_, stream_);
+            i = end;
         }
-        out.id[i] = cid;
+    } else {
+        run_linear(x_buf_.get(), dw, logits_buf_.get(), n, Act::F32);
+        for (int64_t i = 0; i < n; ++i) {
+            const auto *row = logits_buf_.get() + i * vocab;
+            mtp_pick(row, vocab, temps[i], zero_err_.get(), zero_err_.get(), zero_err_.get(),
+                     emb_err_.get(), mtp_pick_dev_.get() + i, stream_);
+            if (cd) logits_topk(row, 1, vocab, valid(i), cd + i * kLogitCands, nan + i, cand_ws_.get(),
+                                cand_ws_bytes_, stream_);
+        }
     }
-    return out;
+    std::array<MtpPick, kMaxVerifyRows> host;
+    std::array<LogitCand, kMaxVerifyRows * kLogitCands> candidates;
+    STRIX_HIP_CHECK(hipMemcpyAsync(host.data(), mtp_pick_dev_.get(), n * sizeof(MtpPick), hipMemcpyDeviceToHost,
+                                   stream_), "MTP picks");
+    if (cd) {
+        STRIX_HIP_CHECK(hipMemcpyAsync(candidates.data(), cd, n * kLogitCands * sizeof(LogitCand),
+                                       hipMemcpyDeviceToHost, stream_), "MTP candidates");
+    }
+    STRIX_HIP_CHECK(hipStreamSynchronize(stream_), "MTP batch sync");
+    const auto &map = model_.compact_to_vocab();
+    auto token = [&](int32_t id) {
+        return !two_stage && id >= 0 && static_cast<size_t>(id) < map.size() ? map[id] : id;
+    };
+    for (int64_t i = 0; i < n; ++i) {
+        const auto &p = host[i];
+        report_embedding_error(p.emb, dm.vocab);
+        const int32_t best = p.nan ? p.best : token(p.best);
+        if (!cd) {
+            picks[i] = {best, p.best_v, p.second_v, p.nan != 0, p.p_top1};
+        } else {
+            auto &out = cands[i];
+            out.best = best;
+            out.best_v = p.best_v;
+            out.second_v = p.second_v;
+            out.nan = p.nan != 0;
+            out.p_top1 = p.p_top1;
+            for (int j = 0; j < kLogitCands; ++j) {
+                const auto &z = candidates[i * kLogitCands + j];
+                out.id[j] = token(z.id);
+                out.v[j] = z.v;
+            }
+        }
+    }
 }
 
 std::vector<uint16_t> Mistral5Session::capture_calibration_hidden_states(const std::vector<int32_t> &prompt_ids,

@@ -316,8 +316,11 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         out.hw.verify_base_ms = solo_grid[1];
 
         const std::vector<int> kNodes = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24};
+        // The calibration grid goes up to 24, but a packed Mistral 5 verify can serve at most 16 rows.
+        const int max_rows = static_cast<int>(std::min<int64_t>(kNodes.back(), backend.max_verify_rows()));
         std::map<int, float> node_latencies;
         for (int k : kNodes) {
+            if (k > max_rows) break;
             std::vector<LmBackend::VerifyRun> runs;
             if (total_slots >= 4 && k >= 4) {
                 const int base_r = k / 4, rem = k % 4;
@@ -352,7 +355,7 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
         backend.reset();
 
         std::vector<float> verify_grid(25, 0.0f);
-        for (size_t i = 0; i < kNodes.size(); ++i) {
+        for (size_t i = 0; i < node_latencies.size(); ++i) {
             const int n_curr = kNodes[i];
             float lat_curr = node_latencies[n_curr];
             if (i == 0) {
@@ -367,16 +370,19 @@ MtpCalibResult calibrate_mtp_profile(const ServerSettings &settings, const Serve
                 }
             }
         }
-        if (verify_grid.size() >= 25 && verify_grid[1] > 1.0f) {
+        const int last = node_latencies.rbegin()->first;
+        if (last > 4 && verify_grid[1] > 1.0f) {
+            // Preserve the cache format. Extend the cost curve only beyond the scheduler's row budget.
+            out.hw.verify_step_ms = std::max(0.1f, (verify_grid[last] - verify_grid[4]) / (last - 4));
+            for (int k = last + 1; k <= 24; ++k)
+                verify_grid[k] = verify_grid[last] + (k - last) * out.hw.verify_step_ms;
             out.hw.verify_latencies = verify_grid;
-            out.hw.verify_step_ms = std::max(0.1f, (verify_grid[24] - verify_grid[4]) / 20.0f);
         }
         slog(LogLevel::Debug,
              "startup: [MTP_CALIB] live calibration done: draft(1)=%.2f ms, draft(%d)=%.2f ms, solo_v[1]=%.2f ms, "
-             "solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[16]=%.2f ms, batch_v[24]=%.2f ms",
+             "solo_v[4]=%.2f ms, batch_v[4]=%.2f ms, batch_v[%d]=%.2f ms",
              out.hw.draft_step_ms, (int)total_slots, out.hw.draft_batch_step_ms, out.hw.solo_verify_latencies[1],
-             out.hw.solo_verify_latencies[4], out.hw.verify_latencies[4], out.hw.verify_latencies[16],
-             out.hw.verify_latencies[24]);
+             out.hw.solo_verify_latencies[4], out.hw.verify_latencies[4], last, out.hw.verify_latencies[last]);
     } catch (const std::exception &ex) {
         slog(LogLevel::Warning, "startup: [MTP_CALIB] live calibration failed (%s); using baseline", ex.what());
         backend.reset();
@@ -1148,7 +1154,7 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         (model.has_lm_head_2s() ? "+lm2s_m1536" : "") +
         (kv_q8 ? "+kvq8" : "") +
         (use_uncensor ? "+uncensor" : "") +
-        "+mistral5_solo16";
+        "+mistral5_solo16_batch16";
 
     const int draft_head_bits = (model.draft_head().bits > 0) ? model.draft_head().bits : model.lm_head().bits;
     const MtpCalibResult calib = calibrate_mtp_profile(

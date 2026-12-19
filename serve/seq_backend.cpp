@@ -78,16 +78,23 @@ bool GpuArbiter::others_decoding_locked(int seq) const {
     return false;
 }
 
+// Do not let a stream of new drafts and verifies reclaim every GPU turn once the decode quantum is met.
+// A hold or a decoding slot's own forward must never block the verifies that let a prefill make progress.
+bool GpuArbiter::prefill_due_locked(double now) const {
+    if (prefill_waiting_.empty() || decoding_.empty() ||
+        stats_.verify_batches - last_prefill_batch_ < prefill_yield_batches_) return false;
+    for (int seq : prefill_waiting_)
+        if (!decoding_.count(seq) && prefill_turn_locked(seq, now)) return true;
+    return false;
+}
+
 bool GpuArbiter::can_run_locked(int seq, Kind kind, double now) const {
     if (busy_) return false;
     if (kind == Kind::Hint) return true;
     if (kind == Kind::Resolve) return resolving_.count(seq) > 0;
     if (!resolving_.empty()) return false;  // the batch's resolutions first (its shared workspaces)
 
-    // Batch runs before heavy Prefill, but lightweight Call (restore_snapshot, short prefill <= 128)
-    // must slip in so waiting slots can join the active decode batch immediately.
-    if (kind == Kind::Prefill && lead_ready_locked(now)) return false;
-    if (kind == Kind::Prefill && has_pending_verifies_locked()) return false;
+    if (kind == Kind::Prefill && has_pending_verifies_locked() && !prefill_due_locked(now)) return false;
 
     // Deficit Round Robin Event-Driven Quantum Interleaving:
     // If other slots are actively decoding and this slot is running an exclusive prefill chunk (not decoding itself),
@@ -134,7 +141,7 @@ bool GpuArbiter::poisoned_locked(int seq) const {
     return failed_ || epoch_[(size_t)seq] != failures_;
 }
 
-bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t rows) {
+bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t rows, int64_t shared_chunk) {
     std::unique_lock<std::mutex> lock(mu_);
     // A Hint is advisory (reads, prefetches): after a failed call there is nothing trustworthy left to read,
     // so it skips f and reports false instead of throwing - an advisory call must never be what takes a worker
@@ -163,6 +170,10 @@ bool GpuArbiter::run(int seq, Kind kind, const std::function<void()> &f, int64_t
         if (poisoned_locked(seq)) {
             cv_.notify_all();  // refused below, without running: a prefill that yielded to it has to look again
         } else if (!decoding_.count(seq)) {
+            if (shared_chunk > 0 && rows > shared_chunk && others_decoding_locked(seq)) {
+                cv_.notify_all();
+                return false;
+            }
             last_prefill_batch_ = stats_.verify_batches;
             last_prefill_seq_ = seq;
             prefill_rows_[(size_t)seq] += rows;
@@ -231,7 +242,7 @@ bool GpuArbiter::run_concurrent(int seq, bool advisory, const std::function<void
 }
 
 bool GpuArbiter::lead_ready_locked(double now) const {
-    if (busy_ || !resolving_.empty() || !calls_waiting_.empty()) return false;
+    if (busy_ || !resolving_.empty() || !calls_waiting_.empty() || prefill_due_locked(now)) return false;
     double first = 0;
     int waiting = 0;
     bool first_alone = false;  // the oldest waiting run can't share a forward: no partner to wait for
@@ -354,7 +365,7 @@ void GpuArbiter::run_batch(std::unique_lock<std::mutex> &lock) {
 }
 
 bool GpuArbiter::draft_ready_locked(double now) const {
-    if (busy_ || !resolving_.empty() || !calls_waiting_.empty()) return false;
+    if (busy_ || !resolving_.empty() || !calls_waiting_.empty() || prefill_due_locked(now)) return false;
     double first = 0;
     int waiting = 0;
     for (const auto &[s, d] : pending_drafts_) {
@@ -874,10 +885,15 @@ std::vector<float> SeqBackend::forward_verify(const std::vector<int32_t> &ids, i
 LogitRows SeqBackend::forward_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
                                    const LogitMasks *masks) {
     LogitRows l;
-    const GpuArbiter::Kind k = (ids.size() > 128) ? GpuArbiter::Kind::Prefill : GpuArbiter::Kind::Call;
-    arb_.run(seq_, k, [&] { l = arb_.backend().forward_rows(seq_, ids, n_logits, cands, n_valid, masks); },
-             (int64_t)ids.size());
+    try_prefill(ids, n_logits, cands, n_valid, masks, 0, l);
     return l;
+}
+
+bool SeqBackend::try_prefill(const std::vector<int32_t> &ids, int64_t n_logits, bool cands, int64_t n_valid,
+                             const LogitMasks *masks, int64_t shared_chunk, LogitRows &out) {
+    const auto kind = ids.size() > 128 ? GpuArbiter::Kind::Prefill : GpuArbiter::Kind::Call;
+    return arb_.run(seq_, kind, [&] { out = arb_.backend().forward_rows(seq_, ids, n_logits, cands, n_valid, masks); },
+                    static_cast<int64_t>(ids.size()), shared_chunk);
 }
 
 LogitRows SeqBackend::forward_verify_rows(const std::vector<int32_t> &ids, int64_t n_logits, bool cands,

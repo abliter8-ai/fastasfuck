@@ -348,8 +348,92 @@ void test_pool_cow_and_delta() {
     std::printf("[PASS] pool_cow_and_delta (page-256 CoW + truncate + [from-1, n-1) delta + kv_q8 7.75 GiB/1M layout)\n");
 }
 
+void test_decode_batch(const Mistral5Model &model, bool kv_q8) {
+    constexpr int slots = 8;
+    const int64_t vocab = model.dims().vocab;
+    Mistral5Backend solo(model, 2304, 512, true, slots, 0, kv_q8);
+    Mistral5Backend batch(model, 2304, 512, true, slots, 0, kv_q8);
+    // Cross a KV8 group, a physical page and the dense-to-sparse DSA transition in different slots.
+    const int lengths[slots] = {31, 255, 17, 127, 2047, 2050, 62, 512};
+    for (int seq = 0; seq < slots; ++seq) {
+        for (int start = 0; start < lengths[seq]; start += 512) {
+            std::vector<int32_t> ids(std::min(512, lengths[seq] - start));
+            std::iota(ids.begin(), ids.end(), 1000 + seq * 4096 + start);
+            solo.forward_rows(seq, ids, 0, false, 0);
+            batch.forward_rows(seq, ids, 0, false, 0);
+        }
+    }
+
+    for (int count : {2, 4, 8}) {
+        float max_diff = 0;
+        for (int pass = 0; pass < 3; ++pass) {
+            const bool cands = pass == 1;
+            std::vector<LmBackend::MtpDraftRun> drafts;
+            for (int i = 0; i < count; ++i) {
+                const int seq = (count + pass - 1 - i) % count;
+                drafts.push_back({seq, 3000 + pass * slots + i, 0, 1.0f + 0.1f * i, vocab});
+            }
+            const auto first = batch.forward_mtp_top2_batch(drafts);
+            for (int i = 0; i < count; ++i) {
+                auto &r = drafts[i];
+                const auto ref = solo.forward_mtp_top2(r.seq, r.token_id, 0, r.inv_T);
+                STRIX_CHECK(!ref.nan && !first[i].nan && ref.best == first[i].best &&
+                            std::abs(ref.best_v - first[i].best_v) <= 1e-4f &&
+                            std::abs(ref.p_top1 - first[i].p_top1) <= 1e-5f, "MTP draft mismatch, seq ", r.seq);
+                r.step = 1;
+                r.token_id = ref.best;
+            }
+            const auto second = batch.forward_mtp_cands_batch(drafts);
+            std::vector<LmBackend::VerifyRun> runs;
+            std::vector<LmBackend::VerifyResolve> keep;
+            for (int i = 0; i < count; ++i) {
+                const auto &r = drafts[i];
+                const auto ref = solo.forward_mtp_cands(r.seq, r.token_id, 1, r.inv_T, vocab);
+                STRIX_CHECK(!ref.nan && !second[i].nan && ref.best == second[i].best &&
+                            std::abs(ref.best_v - second[i].best_v) <= 1e-4f, "MTP chain mismatch, seq ", r.seq);
+                std::vector<int32_t> ids{3000 + pass * slots + i, r.token_id, ref.best};
+                if (pass == 1) ids.front() += 13;  // force catch-up including pair zero
+                const int n = (i % 2 == 0) ? 3 : 1;
+                ids.resize(n);
+                runs.push_back({r.seq, std::move(ids), nullptr});
+                keep.push_back({r.seq, (i + pass) % n + 1, -1, pass == 1 && i == count - 1});
+            }
+            const auto all = batch.verify_batch(runs, cands, vocab);
+            for (int i = 0; i < count; ++i) {
+                const auto &r = runs[i];
+                const auto ref = solo.verify_batch({r}, cands, vocab).front();
+                const auto &got = all[i];
+                STRIX_CHECK(ref.rows == got.rows && ref.row == got.row && ref.cands == got.cands, "batch shape");
+                if (cands) {
+                    STRIX_CHECK(ref.nan == got.nan && ref.cand_id == got.cand_id, "candidate IDs, seq ", r.seq);
+                    max_diff = std::max(max_diff, max_abs_diff(ref.cand_v, got.cand_v));
+                } else {
+                    for (int64_t j = 0; j < ref.rows; ++j) {
+                        auto greedy = [&](const LogitRows &l) {
+                            const auto start = l.full.begin() + j * l.row;
+                            return std::max_element(start, start + l.row) - start;
+                        };
+                        STRIX_CHECK(greedy(ref) == greedy(got), "greedy token, seq ", r.seq, " row ", j);
+                    }
+                    max_diff = std::max(max_diff, max_abs_diff(ref.full, got.full));
+                }
+                STRIX_CHECK(max_diff <= 1e-4f, "batch logit delta ", max_diff, " seq ", r.seq, " pass ", pass);
+                if (keep[i].drop) solo.drop_verify(r.seq);
+                else solo.keep_verify(r.seq, keep[i].rows, -1);
+            }
+            std::reverse(keep.begin(), keep.end());
+            batch.keep_verify_batch(keep);
+            for (int seq = 0; seq < count; ++seq)
+                STRIX_CHECK(batch.pos(seq) == solo.pos(seq), "verify resolution position, seq ", seq);
+        }
+        std::printf("[PASS] decode batch slots=%d kv_q8=%d max logit delta=%g\n", count, kv_q8, max_diff);
+    }
+}
+
 void test_with_weights(const std::string &weights_path) {
     Mistral5Model model(weights_path, Act::BF16);
+    test_decode_batch(model, false);
+    test_decode_batch(model, true);
     const int64_t cap = 2048;
     const int64_t pool_cap = 4096;
 

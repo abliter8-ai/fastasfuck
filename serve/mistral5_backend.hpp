@@ -5,6 +5,7 @@
 #include "runtime/mistral5.hpp"
 #include "serve/engine.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -64,7 +65,9 @@ public:
     BackendStats backend_stats() const override;
 
     bool has_mtp() const override { return mtp_; }
-    bool batchable(int) const override { return false; }
+    int64_t max_verify_rows() const override {
+        return std::min(max_chunk(), Mistral5Session::kMaxVerifyRows);
+    }
     float mtp_draft_step_ms() const override { return 1.0f; }
     float mtp_draft_extra_ms(int64_t pos) const override;
     float mtp_verify_extra_ms(int64_t pos, int64_t rows) const override;
@@ -75,6 +78,8 @@ public:
         return forward_mtp_top2(0, token_id, step, inv_T);
     }
     Top2 forward_mtp_top2(int seq, int32_t token_id, int64_t step, float inv_T = 1.0f) override;
+    std::vector<Top2> forward_mtp_top2_batch(const std::vector<MtpDraftRun> &runs) override;
+    std::vector<MtpDraftCands> forward_mtp_cands_batch(const std::vector<MtpDraftRun> &runs) override;
     bool supports_draft_cands() const override { return mtp_; }
     MtpDraftCands forward_mtp_cands(int32_t token_id, int64_t step, float inv_T = 1.0f,
                                     int64_t n_valid = 0) override {
@@ -85,6 +90,7 @@ public:
 
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override;
     void keep_verify(int seq, int64_t rows, int32_t carry) override;
+    void keep_verify_batch(const std::vector<VerifyResolve> &runs) override;
     void drop_verify(int seq) override;
 
     void save_snapshot(int slot) override { save_snapshot(0, slot); }

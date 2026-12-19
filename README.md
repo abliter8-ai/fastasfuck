@@ -1,3 +1,22 @@
+# fastasfuck (abliter8-ai fork)
+
+> **abliter8-ai Mistral-NanoChonk-95B-A7B GSQ-RCO Release (`abliter8/gsq-rco`)**
+>
+> Ready-to-serve GSQ-RCO quantized `mistral5` pack with our calibrated Depth-5 MTP drafter merged directly into a single `.faf` file.
+>
+> - **Merged Depth-5 `.faf` Pack (HF):** [abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf) (`50.34 GiB`)
+> - **Full Release Collection (HF):** [abliter8-ai-nanochonk-95b-a7b-gsq-rco](https://huggingface.co/collections/abliter8-ai/abliter8-ai-nanochonk-95b-a7b-gsq-rco)
+> - **Companion Hub & Benchmarks (GitHub):** [abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)
+> - **Upstream Repo & Merged Concurrency PR:** [Cheblan/fastasfuck](https://github.com/Cheblan/fastasfuck) · [PR #111](https://github.com/Cheblan/fastasfuck/pull/111) (batched `mistral5` decode merged upstream — upstream `main` runs this `.faf` pack natively)
+>
+> | Pack | 59-prompt server panel (depth 2) | Concurrent short-context `C=8` (agg / stream) | Notes |
+> |---|---|---|---|
+> | **Mistral-NanoChonk-95B-A7B-GSQ-RCO-d5.faf** | **75.60 tok/s** agg (**75.98** median), `59/59` complete | **142.12 tok/s** agg / **19.52** stream (**154.11** overlap) | 0 errors / 0 evictions |
+>
+> *The README and benchmarks below are from upstream `Cheblan/fastasfuck` (AGPL-3.0).*
+
+---
+
 # fastasfuck
 
 <p align="center">

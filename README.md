@@ -2,7 +2,7 @@
 
 > **abliter8-ai Mistral-NanoChonk-95B-A7B GSQ-RCO Release (`abliter8/gsq-rco`)**
 >
-> Ready-to-serve GSQ-RCO quantized `mistral5` pack with our calibrated Depth-5 MTP drafter merged directly into a single `.faf` file.
+> Built on Cheblan's upstream [`weights_speedy_ht4.faf`](https://huggingface.co/Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf) base pack (all 913 base tensors untouched), with our Depth-5 `c4-d5-r3b` MTP drafter merged into the 15 packed MTP tensors.
 >
 > - **Merged Depth-5 `.faf` Pack (HF):** [abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf) (`50.34 GiB`)
 > - **Full Release Collection (HF):** [abliter8-ai-nanochonk-95b-a7b-gsq-rco](https://huggingface.co/collections/abliter8-ai/abliter8-ai-nanochonk-95b-a7b-gsq-rco)

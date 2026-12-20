@@ -1,19 +1,21 @@
-# fastasfuck (abliter8-ai fork)
+# faf (formerly fastasfuck — abliter8-ai fork archived for reference)
 
-> **abliter8-ai Mistral-NanoChonk-95B-A7B GSQ-RCO Release (`abliter8/gsq-rco`)**
+> **Track upstream directly: [`Cheblan/faf`](https://github.com/Cheblan/faf) (`2.1.0+`)**
+>
+> Our PR ([`#111`](https://github.com/Cheblan/fastasfuck/pull/111), batched `mistral5` decode + fair prefill arbitration) is **merged upstream**. As of **`2.1.0`**, Cheblan renamed the project from `fastasfuck` / `strix` to **`faf`** (`faf-server`, `faf-webui`, `ghcr.io/cheblan/faf:2.1.0`), adding a **+9.1% to +13.3% Mistral 5 Nano prefill speedup (4K–128K)**, WebUI improvements, and explicit `ngram-in-ram`. **No fork is required** to run our `.faf` pack — use upstream [`Cheblan/faf`](https://github.com/Cheblan/faf).
 >
 > Built on Cheblan's upstream [`weights_speedy_ht4.faf`](https://huggingface.co/Cheblan/NemoChonk-Nano-95B-A7B-Preview-faf) base pack (all 913 base tensors untouched), with our Depth-5 `c4-d5-r3b` MTP drafter merged into the 15 packed MTP tensors.
 >
 > - **Merged Depth-5 `.faf` Pack (HF):** [abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf](https://huggingface.co/abliter8-ai/Mistral-NanoChonk-95B-A7B-GSQ-RCO-faf) (`50.34 GiB`)
 > - **Full Release Collection (HF):** [abliter8-ai-nanochonk-95b-a7b-gsq-rco](https://huggingface.co/collections/abliter8-ai/abliter8-ai-nanochonk-95b-a7b-gsq-rco)
 > - **Companion Hub & Benchmarks (GitHub):** [abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO](https://github.com/abliter8-ai/abliter8-ai-Mistral-NanoChonk-95B-A7B-GSQ-RCO)
-> - **Upstream Repo & Merged Concurrency PR:** [Cheblan/fastasfuck](https://github.com/Cheblan/fastasfuck) · [PR #111](https://github.com/Cheblan/fastasfuck/pull/111) (batched `mistral5` decode merged upstream — upstream `main` runs this `.faf` pack natively)
+> - **Upstream Repo (`faf` `2.1.0+`):** [Cheblan/faf](https://github.com/Cheblan/faf) · [PR #111](https://github.com/Cheblan/fastasfuck/pull/111) (merged)
 >
 > | Pack | 59-prompt server panel (depth 2) | Concurrent short-context `C=8` (agg / stream) | Notes |
 > |---|---|---|---|
 > | **Mistral-NanoChonk-95B-A7B-GSQ-RCO-d5.faf** | **75.60 tok/s** agg (**75.98** median), `59/59` complete | **142.12 tok/s** agg / **19.52** stream (**154.11** overlap) | 0 errors / 0 evictions |
 >
-> *The README and benchmarks below are from upstream `Cheblan/fastasfuck` (AGPL-3.0).*
+> *The README and benchmarks below are from the pre-rename upstream `Cheblan/fastasfuck` snapshot (AGPL-3.0).*
 
 ---
 

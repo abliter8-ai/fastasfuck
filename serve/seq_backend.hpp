@@ -284,6 +284,9 @@ public:
     void import_state(const HostBuffer &state, int64_t n, int64_t from = 0) override;
     std::string state_fingerprint() const override { return be().state_fingerprint(); }
     std::string describe() const override { return be().describe() + ", seq " + std::to_string(seq_); }
+    bool has_engram() const override { return be().has_engram(); }
+    const FafEngramStore *engram_store() const override { return be().engram_store(); }
+    int64_t inject_engram(const std::vector<uint32_t> &card_ids) override;
 
     // The engine marks a request's start (GpuArbiter::begin_request) and its decode (GpuArbiter::set_decoding).
     void begin_request() { arb_.begin_request(seq_); }

@@ -1230,7 +1230,11 @@ void Engine::run(Job &job, Slot &sl) {
         finished = true;
         res.finish_reason = reason;
         if (req.capture_tokens) {
-            res.tokens = sl.seq;
+            if (req.engram_tokens > 0 && static_cast<int64_t>(sl.seq.size()) >= req.engram_tokens) {
+                res.tokens.assign(sl.seq.begin() + req.engram_tokens, sl.seq.end());
+            } else {
+                res.tokens = sl.seq;
+            }
         }
         const double t_done = now_s();
         res.total_ms = (t_done - job.enqueued) * 1e3;
@@ -1343,28 +1347,56 @@ void Engine::run(Job &job, Slot &sl) {
         }
         const std::vector<int32_t> &prompt = has_images ? req.cache_key : req.prompt;
         const int64_t P = (int64_t)prompt.size();
-        const int64_t live_common = common_token_prefix(sl.seq, prompt);  // before resume_point moves the live session
-        const int64_t live_n = (int64_t)sl.seq.size();
-        const double t_resume0 = now_s();
-        int64_t start = resume_point(sl, prompt, live_common, resume_src, !has_images);
-        cache_load_s = now_s() - t_resume0;  // the state-restore phase (lookup + load; nothing for a live resume)
-        if (has_images && start > 0) {  // a state saved mid-image (or a key collision): the image rows would
-            bool mid_image = false;     // not be in it - prefill the whole prompt instead
-            for (const PrefillImage &im : req.prefill_images)
-                mid_image |= start > im.row_start && start < im.row_start + im.rows;
-            if (mid_image) {
+        const bool has_engram = !req.engram_cards.empty();
+        if (has_engram) {
+            FAF_CHECK(!has_images, "Engine::run: engram injection not combined with vision prompts");
+            FAF_CHECK(sl.be->has_engram(), "Engine::run: engram_cards supplied on backend without engram store");
+        }
+        int64_t start = 0;
+        if (has_engram) {
+            sl.be->reset();
+            sl.seq.clear();
+            sl.suffix_acc.reset();
+            if (!ensure_kv_pages_for(sl, req.engram_tokens + P, /*replace_slot=*/true))
+                throw runtime::KvPoolExhaustedError("KV page pool exhausted");
+            const int64_t injected_pos = sl.be->inject_engram(req.engram_cards);
+            FAF_CHECK(injected_pos == req.engram_tokens,
+                      "Engine::run: injected_pos=", injected_pos, " != expected ", req.engram_tokens);
+            sl.seq.assign(static_cast<size_t>(injected_pos), -1);
+            sl.engram_injected = true;
+            resume_src = kResumeCold;
+            res.cached_tokens = 0;
+            log_start(0);
+        } else {
+            if (sl.engram_injected) {
                 sl.be->reset();
                 sl.seq.clear();
-                resume_src = kResumeCold;  // the booked resume source must match what actually runs: a full prefill
-                if (log_enabled(LogLevel::Debug))
-                    slog_event(LogLevel::Debug, "resume", "lost: a saved state ends inside an image block - all %s "
-                               "tokens prefilled", fmt_n(P).c_str());
-                start = 0;
+                sl.suffix_acc.reset();
+                sl.engram_injected = false;
             }
+            const int64_t live_common = common_token_prefix(sl.seq, prompt);  // before resume_point moves the live session
+            const int64_t live_n = (int64_t)sl.seq.size();
+            const double t_resume0 = now_s();
+            start = resume_point(sl, prompt, live_common, resume_src, !has_images);
+            cache_load_s = now_s() - t_resume0;  // the state-restore phase (lookup + load; nothing for a live resume)
+            if (has_images && start > 0) {  // a state saved mid-image (or a key collision): the image rows would
+                bool mid_image = false;     // not be in it - prefill the whole prompt instead
+                for (const PrefillImage &im : req.prefill_images)
+                    mid_image |= start > im.row_start && start < im.row_start + im.rows;
+                if (mid_image) {
+                    sl.be->reset();
+                    sl.seq.clear();
+                    resume_src = kResumeCold;  // the booked resume source must match what actually runs: a full prefill
+                    if (log_enabled(LogLevel::Debug))
+                        slog_event(LogLevel::Debug, "resume", "lost: a saved state ends inside an image block - all %s "
+                                   "tokens prefilled", fmt_n(P).c_str());
+                    start = 0;
+                }
+            }
+            report_resume_loss(prompt, start, live_common, live_n, req.id);
+            res.cached_tokens = start;
+            log_start(start);
         }
-        report_resume_loss(prompt, start, live_common, live_n, req.id);
-        res.cached_tokens = start;
-        log_start(start);
         // Snapshot points: the prompt's last <|im_start|> (where the generation prompt begins; the next turn resumes
         // there), its second-to-last <|im_start|> (the start of the last user message - the user-turn
         // checkpoint: a client rewriting that message, e.g. dropping a reminder it appended, still matches everything
@@ -1397,10 +1429,15 @@ void Engine::run(Job &job, Slot &sl) {
             // prefilling the primed part again. Chat prompts always have one; nothing changes for them.
             if (cut < 0) cut = P;
         }
-        const bool save_sys = cache_ && sys > start && sys < cut && !cache_->contains(prompt.data(), sys);
+        if (has_engram) {
+            cut = -1;
+            ustart = -1;
+            sys = -1;
+        }
+        const bool save_sys = !has_engram && cache_ && sys > start && sys < cut && !cache_->contains(prompt.data(), sys);
         // The user-turn checkpoint: only for user turns, only past the system prefix (the first user message's
         // start is the system entry) and not behind the resume point (then it was saved by an earlier request).
-        const int64_t ust = cache_ && req.user_turn && ustart > sys && ustart >= start ? ustart : -1;
+        const int64_t ust = !has_engram && cache_ && req.user_turn && ustart > sys && ustart >= start ? ustart : -1;
         // Logits rows as the sampler takes them: for greedy / top_k 1..20 (the served defaults) each row's top 20
         // candidates, reduced where the logits are (kernels/logits_topk on the real model) - ~160 bytes a row to the
         // host instead of ~1 MB and a full-row scan; same tokens either way.
@@ -1489,7 +1526,8 @@ void Engine::run(Job &job, Slot &sl) {
             if (end < P)  // the real ids: the lookahead feeds ple_ngram_ids, and the negative cache-key ids
                 sl.be->set_lookahead(std::vector<int32_t>(req.prompt.begin() + end,  // are matchers, never model
                                   req.prompt.begin() + chunk_end(end)));          // inputs (vision)
-            if (!ensure_kv_pages_for(sl, end)) throw runtime::KvPoolExhaustedError("KV page pool exhausted");
+            const int64_t kv_target = has_engram ? (req.engram_tokens + end) : end;
+            if (!ensure_kv_pages_for(sl, kv_target)) throw runtime::KvPoolExhaustedError("KV page pool exhausted");
             if (const PrefillImage *im = block_for(pos)) {  // the whole block (chunk_end checked), in one forward
                 FAF_CHECK(pos == im->row_start && end == im->row_start + im->rows,
                             "Engine::run: the image forward covers rows [", pos, ", ", end, "), the block is [",
@@ -1534,7 +1572,7 @@ void Engine::run(Job &job, Slot &sl) {
                 sl.prefill_tokens += end - pos;
             }
             pos = end;
-            if (!has_images && pos >= runtime::kKvPageSize && (pos & runtime::kKvPageMask) == 0)
+            if (!has_images && !has_engram && pos >= runtime::kKvPageSize && (pos & runtime::kKvPageMask) == 0)
                 sl.be->publish_shared_prefix(prompt, pos);
             if (pos == cut) sl.be->save_snapshot(LmBackend::kTurnSlot);
             if (pos == ust) sl.be->save_snapshot(LmBackend::kUserSlot);
@@ -1576,7 +1614,7 @@ void Engine::run(Job &job, Slot &sl) {
         }
         if (req.prefill_only) {
             finish("stop");
-            if (cache_) {
+            if (cache_ && !has_engram) {
                 const double t0 = now_s();
                 const auto save = [&](int slot, int64_t n, PromptCache::Kind kind, const char *what) {
                     save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id);
@@ -2732,9 +2770,9 @@ void Engine::run(Job &job, Slot &sl) {
         finish(reason);
         // Captures replay token streams - an image prompt's stream carries image_pad rows without their
         // pixels, so image requests are not captured.
-        if (!options_.capture_dir.empty() && reason != "cancelled" && !has_images) capture(sl, req, steps, reason);
+        if (!options_.capture_dir.empty() && reason != "cancelled" && !has_images && !has_engram) capture(sl, req, steps, reason);
         // After the response: the new prefixes go to the prompt cache's RAM tier (the disk only later, if at all).
-        if (cache_ && reason != "cancelled") {
+        if (cache_ && !has_engram && reason != "cancelled") {
             const double t0 = now_s();
             const auto save = [&](int slot, int64_t n, PromptCache::Kind kind, const char *what) {
                 save_state(sl, prompt.data(), slot, n, kind, what, req.one_shot, req.id);

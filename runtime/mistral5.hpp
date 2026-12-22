@@ -230,6 +230,12 @@ public:
     void export_state(int seq, const Mistral5Snapshot &snap, uint8_t *out, size_t bytes, int64_t from = 0) const;
     void import_state(int seq, const uint8_t *in, size_t bytes, int64_t n, int64_t from = 0);
 
+    size_t dsa_kv_slice_bytes(int64_t n_rows, bool include_mtp = false) const;
+    void export_dsa_kv_slice(int seq, int64_t from, int64_t n_rows, std::vector<uint8_t> &out,
+                             bool include_mtp = false) const;
+    void append_dsa_kv_slice(int seq, const uint8_t *slice, size_t bytes, int64_t n_rows,
+                             bool slice_has_mtp = false);
+
     int64_t kv_pool_free_pages() const { return kv_pool_ ? kv_pool_->free_pages() : 0; }
     int64_t kv_pool_total_pages() const { return kv_pool_ ? kv_pool_->total_pages() : 0; }
     bool kv_tail_page_shared(int seq = 0) const;

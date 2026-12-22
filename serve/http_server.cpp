@@ -315,6 +315,7 @@ struct HttpServer::ChatPrep {
     bool clamped = false;
     std::string format_row;   // the debug request line's response_format, if one was asked
     std::string vision_note;  // the debug request line's images, if the request carried any
+    std::string engram_note;  // the debug request line's baked engram cards, if triggered
     std::shared_ptr<json::Value> tools;  // the request's tools (gen.parser.tools), outliving it inside the engine
 };
 
@@ -325,6 +326,7 @@ struct HttpServer::ResponsesPrep {
     int64_t prefix_len = 0;
     std::vector<StoredImage> session_images;
     std::vector<int32_t> prompt_ids;
+    size_t engram_adj_prompt_len = 0;
     std::shared_ptr<json::Value> tools = std::make_shared<json::Value>();
 };
 
@@ -522,6 +524,85 @@ void HttpServer::attach_vision_plan(GenerationRequest &gen, std::vector<vision::
                            err_param);
 }
 
+namespace {
+
+std::string extract_last_user_text_chat(const json::Value &messages) {
+    if (!messages.is_array()) return {};
+    const auto &arr = messages.as_array("messages");
+    for (auto it = arr.rbegin(); it != arr.rend(); ++it) {
+        const json::Value *role = it->find("role"), *content = it->find("content");
+        if (!role || !role->is_string() || role->as_string("role") != "user" || !content) continue;
+        std::string txt;
+        if (content->is_string()) {
+            txt = content->as_string("content");
+        } else if (content->is_array()) {
+            for (const json::Value &part : content->as_array("content")) {
+                if (!part.is_object()) continue;
+                const json::Value *tp = part.find("type"), *tv = part.find("text");
+                if (tp && tp->is_string() && (tp->as_string("type") == "text" || tp->as_string("type") == "input_text") &&
+                    tv && tv->is_string()) {
+                    if (!txt.empty()) txt.push_back('\n');
+                    txt += tv->as_string("text");
+                }
+            }
+        }
+        if (txt.rfind("<tool_response>", 0) == 0) continue;
+        if (!txt.empty()) return txt;
+    }
+    return {};
+}
+
+std::string extract_last_user_text_responses(const std::vector<ResponsesInputItem> &items) {
+    for (auto it = items.rbegin(); it != items.rend(); ++it) {
+        if (it->kind == ResponsesInputItem::Kind::Message && it->role == "user" && !it->content.empty()) {
+            return it->content;
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+void HttpServer::apply_engram_routing(const std::string &user_text, GenerationRequest &gen,
+                                      const std::optional<int64_t> &max_asked, bool &clamped,
+                                      std::string &engram_note) {
+    engram_note.clear();
+    if (!cfg_.engram_memory || user_text.empty() || !engine_.backend().has_engram()) return;
+    const FafEngramStore *store = engine_.backend().engram_store();
+    if (!store) return;
+
+    const auto hits = store->route(user_text, cfg_.engram_top_k, cfg_.engram_max_tokens);
+    if (hits.empty()) return;
+
+    int64_t slice_rows = 0;
+    gen.engram_cards.clear();
+    gen.engram_cards.reserve(hits.size());
+    for (const auto &h : hits) {
+        gen.engram_cards.push_back(h.global_card_id);
+        slice_rows += static_cast<int64_t>(h.n_rows);
+    }
+    const int64_t hlen = static_cast<int64_t>(store->header_ids().size());
+    gen.engram_tokens = hlen + slice_rows;
+
+    const int32_t bos_id = tok_.id_of("<s>");
+    const int32_t sys_open_id = tok_.id_of("[SYSTEM_PROMPT]");
+    const int32_t sys_close_id = static_cast<int32_t>(store->header().sys_close_id);
+    if (gen.prompt.size() >= 2 && gen.prompt[0] == bos_id && gen.prompt[1] == sys_open_id) {
+        gen.prompt.erase(gen.prompt.begin(), gen.prompt.begin() + 2);
+    } else if (!gen.prompt.empty() && gen.prompt[0] == bos_id) {
+        gen.prompt[0] = sys_close_id;
+    }
+    gen.max_tokens = clamp_max_tokens(max_asked, static_cast<int64_t>(gen.prompt.size()) + gen.engram_tokens,
+                                      engine_.capacity(), clamped);
+
+    engram_note = std::to_string(hits.size()) + " cards, " + std::to_string(slice_rows) + " tok (";
+    for (size_t i = 0; i < hits.size(); ++i) {
+        if (i > 0) engram_note += ", ";
+        engram_note += hits[i].slug + "#" + std::to_string(hits[i].local_rec_id);
+    }
+    engram_note += ")";
+}
+
 void HttpServer::prepare_responses(const json::Value &body, const char *method, const std::string &path,
                                    const std::string &remote_addr, int64_t id, bool stream_override,
                                    ResponsesPrep &p) {
@@ -576,6 +657,16 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
     } else {
         bool clamped = false;
         gen.max_tokens = clamp_max_tokens(rr.max_output_tokens, (int64_t)gen.prompt.size(), engine_.capacity(), clamped);
+        const bool has_vision = !gen.image_pos3.empty();
+        if (!has_vision && !p.is_continuation) {
+            std::string engram_note;
+            apply_engram_routing(extract_last_user_text_responses(rr.input_items), gen, rr.max_output_tokens,
+                                 clamped, engram_note);
+            if (!gen.engram_cards.empty()) {
+                p.engram_adj_prompt_len = gen.prompt.size();
+                if (log_enabled(LogLevel::Debug)) gen.log.detail.push_back(log_str("engram", engram_note));
+            }
+        }
     }
 
     const bool thinking = !(rr.template_options.enable_thinking.has_value() && !*rr.template_options.enable_thinking);
@@ -608,11 +699,14 @@ void HttpServer::save_responses_entry(const std::string &resp_id, int64_t create
                                       const std::vector<int32_t> &prompt_ids,
                                       const std::vector<StoredImage> &session_images,
                                       std::vector<int32_t> tokens_to_save, const GenerationResult &r,
-                                      const json::Value &output_items, bool incomplete, bool resolve_prev) {
+                                      const json::Value &output_items, bool incomplete, bool resolve_prev,
+                                      size_t engram_adj_prompt_len) {
     std::vector<int32_t> real_to_save = prompt_ids;
-    if (tokens_to_save.size() > prompt_ids.size())
-        real_to_save.insert(real_to_save.end(), tokens_to_save.begin() + (int64_t)prompt_ids.size(),
+    const size_t skip_prefix = (engram_adj_prompt_len > 0) ? engram_adj_prompt_len : prompt_ids.size();
+    if (tokens_to_save.size() > skip_prefix)
+        real_to_save.insert(real_to_save.end(), tokens_to_save.begin() + (int64_t)skip_prefix,
                             tokens_to_save.end());
+    if (engram_adj_prompt_len > 0 && !tokens_to_save.empty()) tokens_to_save = real_to_save;
     std::vector<StoredImage> images_to_save = session_images;
     if (resolve_prev && tokens_to_save.empty() && !rr.previous_response_id.empty()) {
         if (auto prev = response_store_.get(rr.previous_response_id)) {
@@ -763,6 +857,8 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
         } catch (const std::exception &e) {
             throw ApiError(400, e.what(), "messages");
         }
+    } else {
+        apply_engram_routing(extract_last_user_text_chat(cr.messages), gen, cr.max_tokens, clamped, p.engram_note);
     }
 }
 
@@ -794,6 +890,7 @@ void HttpServer::fill_chat_generation(const httplib::Request &req, int64_t id, C
         if (cr.n > 1) d.push_back(log_int("n", (long long)cr.n));
         if (!format_row.empty()) d.push_back(log_str("format", format_row));
         if (!vision_note.empty()) d.push_back(log_str("vision", vision_note));
+        if (!p.engram_note.empty()) d.push_back(log_str("engram", p.engram_note));
     }
     gen.id = id, gen.stream = cr.stream;
     gen.logprobs = cr.logprobs;
@@ -1223,7 +1320,7 @@ void HttpServer::routes() {
             }
 
             save_responses_entry(resp_id, created_at, rr, prompt_ids, session_images, r.tokens, r, output_items,
-                                 r.finish_reason == "length", /*resolve_prev=*/false);
+                                 r.finish_reason == "length", /*resolve_prev=*/false, p.engram_adj_prompt_len);
             res.set_content(response_non_stream_body(resp_id, cfg_.model_id, created_at, output_items, r,
                                                      r.finish_reason == "length"),
                             "application/json");
@@ -1233,9 +1330,10 @@ void HttpServer::routes() {
         // Streaming SSE
         res.set_header("Content-Type", "text/event-stream");
         res.set_header("Cache-Control", "no-cache");
+        const size_t engram_adj_len = p.engram_adj_prompt_len;
         res.set_chunked_content_provider("text/event-stream",
                                          [this, sink, resp_id, created_at, rr, tools, session_images,
-                                          prompt_ids](size_t, httplib::DataSink &out) {
+                                          prompt_ids, engram_adj_len](size_t, httplib::DataSink &out) {
             ResponsesStreamEmitter emitter(resp_id, cfg_.model_id, created_at,
                                            [&](const std::string &ev_name, const std::string &json_data) {
                 const std::string frame = "event: " + ev_name + "\ndata: " + json_data + "\n\n";
@@ -1270,7 +1368,7 @@ void HttpServer::routes() {
                     emitter.close_active();
                     save_responses_entry(resp_id, created_at, rr, prompt_ids, session_images, r.tokens, r,
                                          emitter.completed_output_items(), r.finish_reason == "length",
-                                         /*resolve_prev=*/true);
+                                         /*resolve_prev=*/true, engram_adj_len);
                     if (r.finish_reason != "cancelled") {
                         emitter.finish(r, engine_error_type(r), r.error_type);
                     }

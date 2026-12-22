@@ -23,7 +23,7 @@ const char *faf_role_name(FafRole r);
 // v2 added Q8RowMajor, v3 Q8ChunkMajor, v4 Q6RowMajor and Q5RowMajor, v5 HT4 (Q + Su + Sv components,
 // 4-bit Hadamard-trellis weights, kernels/linear_ht4.hpp), v6 MXFP4 (Q + Scale components, OCP FP4 E2M1
 // + UE8M0 block-32 scales); the reader also accepts v1-v5 files (subsets).
-constexpr uint32_t kFafVersion = 6, kFafOldestVersion = 1;
+constexpr uint32_t kFafVersion = 7, kFafOldestVersion = 1;
 constexpr size_t kFafHeaderBytes = 128, kFafTensorAlign = 4096, kFafComponentAlign = 256;
 
 struct FafPart {
@@ -114,8 +114,14 @@ public:
     FafFile &operator=(const FafFile &) = delete;
 
     const std::string &path() const { return path_; }
+    uint32_t version() const { return version_; }
     uint64_t file_bytes() const { return file_bytes_; }
     uint64_t data_offset() const { return data_offset_; }
+    uint64_t weights_end() const { return engram_offset_ > 0 ? engram_offset_ : file_bytes_; }
+    uint64_t engram_offset() const { return engram_offset_; }
+    uint64_t engram_bytes() const { return engram_bytes_; }
+    uint64_t engram_hash() const { return engram_hash_; }
+    bool has_engram() const { return engram_bytes_ > 0; }
     const std::map<std::string, std::string> &meta() const { return meta_; }
     const std::string &meta(const std::string &key) const;  // throws, naming the file, if absent
     const std::vector<FafTensor> &tensors() const { return tensors_; }
@@ -125,14 +131,20 @@ public:
     const void *data(const FafTensor &t, FafRole role) const;  // throws if t has no such component
     // Recomputes every component hash (threads in parallel); throws naming the first mismatch.
     void verify_hashes(int threads) const;
+    void verify_engram_hash() const;
 
 private:
     std::string path_;
     void *map_ = nullptr;
+    uint32_t version_ = kFafVersion;
     uint64_t file_bytes_ = 0, data_offset_ = 0;
+    uint64_t engram_offset_ = 0, engram_bytes_ = 0, engram_hash_ = 0;
     std::map<std::string, std::string> meta_;
     std::vector<FafTensor> tensors_;
     std::map<std::string, size_t> by_name_;
 };
+
+uint64_t faf_attach_engram(const std::string &base_faf_path, const std::string &engram_blob_path,
+                           const std::string &out_faf_path);
 
 }  // namespace faf

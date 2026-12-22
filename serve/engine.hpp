@@ -14,6 +14,7 @@
 // The model sits behind LmBackend, so the loop and the HTTP layer above it are testable without a GPU.
 
 #include "common/check.hpp"
+#include "formats/engram.hpp"
 #include "common/log.hpp"
 #include "serve/capture.hpp"
 #include "serve/output_parser.hpp"
@@ -445,6 +446,16 @@ public:
     virtual std::string state_fingerprint() const = 0;
     virtual std::string describe() const = 0;  // for /health and logs
 
+    virtual bool has_engram() const { return false; }
+    virtual const FafEngramStore *engram_store() const { return nullptr; }
+    virtual int64_t inject_engram(const std::vector<uint32_t> &card_ids) { return inject_engram(0, card_ids); }
+    virtual int64_t inject_engram(int seq, const std::vector<uint32_t> &card_ids) {
+        (void)seq;
+        (void)card_ids;
+        FAF_CHECK(false, "LmBackend::inject_engram: backend '", describe(), "' has no baked engram store");
+        return 0;
+    }
+
 protected:
     void check_seq(int seq, const char *what) const {
         FAF_CHECK(seq >= 0 && seq < n_seqs(), "LmBackend::", what, ": seq ", seq, ", expected 0..", n_seqs() - 1,
@@ -498,6 +509,8 @@ struct GenerationRequest {
     bool parallel_tool_calls = true;         // false: ban <tool_call> after first completed call
     // Optional stripped-line-number tool-response tokens (separated by -1 sentinels) for SuffixIndex lookup_view.
     std::vector<int32_t> suffix_lookup_tokens;
+    std::vector<uint32_t> engram_cards;  // disk-resident FAFENGRM card indices to inject before prefill
+    int64_t engram_tokens = 0;           // header + injected slice rows placed before req.prompt
     int64_t id = 0;       // the HTTP layer's request id, every log line's req=<id>; 0 = none given
     bool stream = false;  // for the log only (the HTTP layer streams or not)
     // The HTTP layer's fields for the request's log lines, printed by the slot's worker when the request starts (left
@@ -993,6 +1006,7 @@ private:
         std::string fatal_pending;    // set by run()'s handler (the slot's thread only)
         bool needs_reset = false;     // the worker's guard saw an error escape the request path: reset before the
                                       // next job (the slot's thread only) - an unclean state must not carry over
+        bool engram_injected = false; // last request on this slot injected baked engram KV slices (slot thread only)
         bool evict_requested = false; // another slot needs KV pages from the pool; under mu_
         bool in_turn = false;         // currently executing a turn (post-queue prefill + decode); under mu_
         bool in_prefill = false;      // currently in prefill phase (begin_turn -> begin_decode/end_turn); under mu_

@@ -51,7 +51,7 @@ FafDevice::FafDevice(const std::string &path, int read_threads) {
     FAF_CHECK(read_threads >= 1 && read_threads <= 64, "FafDevice: read_threads = ", read_threads);
     const auto t0 = std::chrono::steady_clock::now();
     file_ = std::make_unique<FafFile>(path);
-    const uint64_t off = file_->data_offset(), n = file_->file_bytes() - off;
+    const uint64_t off = file_->data_offset(), n = file_->weights_end() - off;
     FAF_CHECK(n > 0, "FafDevice: '", path, "' has an empty data region");
     data_offset_ = off;
     device_bytes_ = n;

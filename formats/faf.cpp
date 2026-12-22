@@ -8,6 +8,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -566,7 +570,8 @@ FafFile::FafFile(const std::string &path) : path_(path) {
             return v;
         };
         FAF_CHECK(std::memcmp(b, kMagic, 8) == 0 || std::memcmp(b, kLegacyMagic, 8) == 0, where, ": not a .faf or legacy .strixw file (bad magic)");
-        const uint32_t version = rd(8, uint32_t{}), hsize = rd(12, uint32_t{});
+        version_ = rd(8, uint32_t{});
+        const uint32_t version = version_, hsize = rd(12, uint32_t{});
         FAF_CHECK(version >= kFafOldestVersion && version <= kFafVersion, where, ": format version ", version,
                     ", this build reads ", kFafOldestVersion, "..", kFafVersion, " (re-run the converter)");
         FAF_CHECK(hsize == kFafHeaderBytes, where, ": header size ", hsize, ", expected ", kFafHeaderBytes);
@@ -576,10 +581,22 @@ FafFile::FafFile(const std::string &path) : path_(path) {
         data_offset_ = rd(32, uint64_t{});
         FAF_CHECK(file_bytes == size, where, ": header says ", file_bytes, " bytes, the file has ", size,
                     " (truncated or appended to)");
-        FAF_CHECK(index_off == kFafHeaderBytes && index_bytes <= size - index_off, where, ": index at ",
-                    index_off, " (", index_bytes, " bytes) doesn't fit the ", size, "-byte file");
+        if (version >= 7) {
+            engram_offset_ = rd(56, uint64_t{});
+            engram_bytes_ = rd(64, uint64_t{});
+            engram_hash_ = rd(72, uint64_t{});
+        }
+        if (engram_offset_ > 0 || engram_bytes_ > 0 || engram_hash_ > 0) {
+            FAF_CHECK(version >= 7 && engram_offset_ % kFafTensorAlign == 0 && engram_offset_ >= data_offset_ &&
+                          engram_offset_ <= size && engram_bytes_ > 0 && engram_bytes_ <= size - engram_offset_ &&
+                          engram_offset_ + engram_bytes_ == size,
+                      where, ": invalid v7 engram region [", engram_offset_, ", +", engram_bytes_, ") in ", size, " B");
+        }
+        const uint64_t w_end = weights_end();
+        FAF_CHECK(index_off == kFafHeaderBytes && index_bytes <= w_end - index_off, where, ": index at ",
+                    index_off, " (", index_bytes, " bytes) doesn't fit the ", w_end, "-byte weights region");
         FAF_CHECK(data_offset_ % kFafTensorAlign == 0 && data_offset_ >= index_off + index_bytes &&
-                        data_offset_ <= size,
+                        data_offset_ <= w_end,
                     where, ": data offset ", data_offset_, " (index ends at ", index_off + index_bytes,
                     ", alignment ", kFafTensorAlign, ")");
         FAF_CHECK(rd(48, uint64_t{}) == faf_hash64(b + index_off, index_bytes), where,
@@ -632,10 +649,10 @@ FafFile::FafFile(const std::string &path) : path_(path) {
                             faf_role_name(want[k].role), " of ", want[k].bytes, " for ",
                             faf_encoding_name(t.encoding), " ", shape_str(t.shape));
                 // g.offset <= size first: past it, size - g.offset wraps and any g.bytes would pass.
-                FAF_CHECK(g.offset >= data_offset_ && g.offset <= size && g.offset % kFafComponentAlign == 0 &&
-                                g.bytes <= size - g.offset,
+                FAF_CHECK(g.offset >= data_offset_ && g.offset <= w_end && g.offset % kFafComponentAlign == 0 &&
+                                g.bytes <= w_end - g.offset,
                             where, ": tensor '", t.name, "' ", faf_role_name(g.role), " at ", g.offset, " (",
-                            g.bytes, " bytes) is outside the data region [", data_offset_, ", ", size,
+                            g.bytes, " bytes) is outside the weights region [", data_offset_, ", ", w_end,
                             ") or not ", kFafComponentAlign, "-aligned");
                 spans.emplace_back(g.offset, g.offset + g.bytes);
             }
@@ -707,6 +724,110 @@ void FafFile::verify_hashes(int threads) const {
     for (int i = 0; i < threads; ++i) pool.emplace_back(worker);
     for (std::thread &th : pool) th.join();
     FAF_CHECK(first_error.empty(), "faf '", path_, "': hash mismatch in ", first_error, " - the file is corrupt");
+}
+
+
+void FafFile::verify_engram_hash() const {
+    if (!has_engram()) return;
+    const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+    FAF_CHECK(fd >= 0, "faf '", path_, "': open for verify_engram_hash failed");
+    try {
+        FafHasher hasher(static_cast<size_t>(engram_bytes_));
+        std::vector<uint8_t> buf(4u << 20);
+        uint64_t rem = engram_bytes_;
+        uint64_t at = engram_offset_;
+        while (rem > 0) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), rem));
+            io::pread_all(fd, buf.data(), n, at, "verify_engram_hash");
+            (void)::posix_fadvise(fd, static_cast<off_t>(at), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+            hasher.update(buf.data(), n);
+            at += n;
+            rem -= n;
+        }
+        const uint64_t got = hasher.final();
+        FAF_CHECK(got == engram_hash_, "faf '", path_, "': engram_hash mismatch (", got, " != expected ",
+                  engram_hash_, ")");
+        ::close(fd);
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
+uint64_t faf_attach_engram(const std::string &base_faf_path, const std::string &engram_blob_path,
+                           const std::string &out_faf_path) {
+    FafFile base(base_faf_path);
+    const uint64_t orig_w_end = base.weights_end();
+    const uint64_t engram_off = align_up(orig_w_end, kFafTensorAlign);
+
+    const int bfd = ::open(base_faf_path.c_str(), O_RDONLY | O_CLOEXEC);
+    FAF_CHECK(bfd >= 0, "faf_attach_engram: open base '", base_faf_path, "' failed");
+    const int efd = ::open(engram_blob_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (efd < 0) { ::close(bfd); FAF_FAIL("faf_attach_engram: open engram '", engram_blob_path, "' failed"); }
+    struct stat est{};
+    FAF_CHECK(::fstat(efd, &est) == 0 && est.st_size >= 128, "faf_attach_engram: bad engram blob");
+    const uint64_t engram_sz = static_cast<uint64_t>(est.st_size);
+    char emagic[8]{};
+    io::pread_all(efd, emagic, 8, 0, "engram magic");
+    FAF_CHECK(std::memcmp(emagic, "FAFENGRM", 8) == 0, "faf_attach_engram: not a FAFENGRM blob");
+
+    const int ofd = ::open(out_faf_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (ofd < 0) {
+        ::close(bfd);
+        ::close(efd);
+        FAF_FAIL("faf_attach_engram: create '", out_faf_path, "' failed: ", std::strerror(errno));
+    }
+
+    bool cloned = false;
+#if defined(__linux__) && defined(FICLONE)
+    if (::ioctl(ofd, FICLONE, bfd) == 0) {
+        cloned = true;
+    }
+#endif
+    if (!cloned) {
+        std::vector<uint8_t> cbuf(32u << 20);
+        uint64_t at = 0;
+        while (at < orig_w_end) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(cbuf.size(), orig_w_end - at));
+            io::pread_all(bfd, cbuf.data(), n, at, "faf_attach_engram copy base");
+            io::pwrite_all(ofd, cbuf.data(), n, at, "faf_attach_engram write base");
+            (void)::posix_fadvise(ofd, static_cast<off_t>(at), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+            at += n;
+        }
+    }
+    ::close(bfd);
+
+    FAF_CHECK(::ftruncate(ofd, static_cast<off_t>(engram_off)) == 0, "faf_attach_engram: align base failed");
+
+    FafHasher hasher(static_cast<size_t>(engram_sz));
+    std::vector<uint8_t> ebuf(4u << 20);
+    uint64_t eat = 0;
+    while (eat < engram_sz) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(ebuf.size(), engram_sz - eat));
+        io::pread_all(efd, ebuf.data(), n, eat, "faf_attach_engram read engram");
+        io::pwrite_all(ofd, ebuf.data(), n, engram_off + eat, "faf_attach_engram write engram");
+        (void)::posix_fadvise(efd, static_cast<off_t>(eat), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+        (void)::posix_fadvise(ofd, static_cast<off_t>(engram_off + eat), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
+        hasher.update(ebuf.data(), n);
+        eat += n;
+    }
+    ::close(efd);
+    const uint64_t ehash = hasher.final();
+    const uint64_t total_bytes = engram_off + engram_sz;
+
+    std::vector<uint8_t> h(kFafHeaderBytes, 0);
+    io::pread_all(ofd, h.data(), kFafHeaderBytes, 0, "faf_attach_engram read hdr");
+    auto at = [&](size_t off, auto v) { std::memcpy(h.data() + off, &v, sizeof(v)); };
+    at(8, kFafVersion);
+    at(40, total_bytes);
+    at(56, engram_off);
+    at(64, engram_sz);
+    at(72, ehash);
+    at(120, faf_hash64(h.data(), 120));
+    io::pwrite_all(ofd, h.data(), kFafHeaderBytes, 0, "faf_attach_engram write hdr");
+    FAF_CHECK(::fdatasync(ofd) == 0, "faf_attach_engram: fdatasync failed");
+    ::close(ofd);
+    return total_bytes;
 }
 
 }  // namespace faf

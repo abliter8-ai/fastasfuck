@@ -144,6 +144,12 @@ public:
 
     std::string describe() const override;
 
+    void enable_engram(const std::string &faf_path, uint64_t engram_offset, uint64_t engram_bytes);
+    bool has_engram() const override { return engram_store_ != nullptr && !header_state_buf_.empty(); }
+    const FafEngramStore *engram_store() const override { return engram_store_.get(); }
+    int64_t inject_engram(const std::vector<uint32_t> &card_ids) override { return inject_engram(0, card_ids); }
+    int64_t inject_engram(int seq, const std::vector<uint32_t> &card_ids) override;
+
 private:
     LogitRows candidate_rows(int64_t rows, int64_t at = 0, int64_t n_valid = 0,
                              const LogitMasks *masks = nullptr);
@@ -163,6 +169,8 @@ private:
     std::optional<AblitSpec> ablit_;
     std::vector<std::vector<Mistral5Snapshot>> snapshots_;
     std::vector<std::vector<bool>> snap_valid_;
+    std::unique_ptr<FafEngramStore> engram_store_;
+    HostBuffer header_state_buf_;
 };
 
 }  // namespace faf

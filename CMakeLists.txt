@@ -149,6 +149,7 @@ add_library(faf_formats STATIC
     formats/q8.cpp
     formats/merge_plan.cpp
     formats/faf.cpp
+    formats/engram.cpp
     formats/ngram_table.cpp
     formats/convert_common.cpp
     formats/convert_qwen4exp.cpp
@@ -381,6 +382,9 @@ faf_add_exe(test_mistral5_kernels faf_kernels faf_formats)
 faf_add_exe(test_mistral5_paged_kv faf_serve_model)
 faf_add_exe(test_mistral5_runtime faf_serve_model)
 faf_add_exe(test_mistral5_serve faf_serve_model)
+faf_add_exe(test_engram_phase0 faf_serve_model)
+faf_add_exe(test_faf_engram faf_serve_model)
+faf_add_exe(faf-bake-engram faf_serve_model)
 faf_add_exe(extract_mistral5_uncensor faf_serve_model)
 faf_add_exe(bench_linear_m faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_moe_uniq faf_kernels faf_formats faf_runtime)

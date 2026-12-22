@@ -1114,6 +1114,9 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
     cfg.thinking_default = settings.on("thinking");
     cfg.thinking_cap = settings.integer("thinking-cap");
     cfg.thinking_cap_grace = settings.integer("thinking-cap-grace");
+    cfg.engram_memory = settings.on("engram-memory");
+    cfg.engram_top_k = static_cast<int>(settings.integer("engram-top-k"));
+    cfg.engram_max_tokens = static_cast<int>(settings.integer("engram-max-tokens"));
 
     const bool want_vision = settings.on("vision");
     std::string vision_weights;
@@ -1188,6 +1191,23 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         backend.set_ablit(*ablit_spec);
         slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
+    }
+    if (cfg.engram_memory) {
+        const FafFile &wf = model.weights().file();
+        if (wf.has_engram()) {
+            backend.enable_engram(weights, wf.engram_offset(), wf.engram_bytes());
+            const auto *es = backend.engram_store();
+            slog(LogLevel::Info,
+                 "startup: engram memory ON: 0 GiB extra GPU weight RAM, %u cartridges, %u cards, %.2f GiB tail "
+                 "(top_k=%d, max_tokens=%d, router=%.2f MiB)",
+                 es->header().n_cartridges, es->header().n_cards,
+                 static_cast<double>(wf.engram_bytes()) / (1ull << 30), cfg.engram_top_k, cfg.engram_max_tokens,
+                 es->header().router_bytes / (1024.0 * 1024.0));
+        } else {
+            slog(LogLevel::Info, "startup: engram memory ON (model has no FAFENGRM tail; routing inactive)");
+        }
+    } else {
+        slog(LogLevel::Info, "startup: engram memory OFF (--engram-memory off)");
     }
     slog(LogLevel::Debug, "startup: KV cache: statically pre-committed KvPagePool (%s, %s pool tokens, max %s/slot, %lld slots)",
          kv_q8 ? "q8" : "bf16",

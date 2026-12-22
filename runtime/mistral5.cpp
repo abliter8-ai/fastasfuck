@@ -815,6 +815,144 @@ void Mistral5Session::import_state(int seq, const uint8_t *in, size_t bytes, int
     st.imported_at = n;
 }
 
+size_t Mistral5Session::dsa_kv_slice_bytes(int64_t n_rows, bool include_mtp) const {
+    FAF_CHECK(n_rows > 0 && n_rows <= cap_, "Mistral5Session::dsa_kv_slice_bytes: n_rows=", n_rows,
+              " outside 1..", cap_);
+    const auto &dm = model_.dims();
+    const size_t e = static_cast<size_t>(elem_bytes_);
+    const size_t kv_row = static_cast<size_t>(dm.kv_dim()) * e;
+    const size_t idx_row = static_cast<size_t>(dm.idx_dim) * e;
+    size_t b = 0;
+    if (kv_q8_) {
+        FAF_CHECK(n_rows % kKv8Group == 0, "Mistral5Session::dsa_kv_slice_bytes: kv_q8 requires n_rows % ",
+                  kKv8Group, " == 0 (got ", n_rows, ")");
+        const int64_t n_grp = n_rows / kKv8Group;
+        const size_t kv8_grp_bytes = kv8_bytes(kKv8Group, dm.kv_dim());
+        b = static_cast<size_t>(dm.n_dsa) *
+            (static_cast<size_t>(n_grp) * kv8_grp_bytes + static_cast<size_t>(n_rows) * idx_row);
+    } else {
+        b = static_cast<size_t>(dm.n_dsa) * static_cast<size_t>(n_rows) * (2 * kv_row + idx_row);
+    }
+    if (include_mtp) b += static_cast<size_t>(n_rows) * (2 * kv_row + idx_row);
+    return b;
+}
+
+void Mistral5Session::export_dsa_kv_slice(int seq, int64_t from, int64_t n_rows, std::vector<uint8_t> &out,
+                                          bool include_mtp) const {
+    const SeqState &st = seqs_.at(static_cast<size_t>(seq));
+    FAF_CHECK(from >= 0 && n_rows > 0 && from + n_rows <= st.pos,
+              "Mistral5Session::export_dsa_kv_slice: range [", from, ", ", from + n_rows, ") outside 0..", st.pos);
+    if (kv_q8_) {
+        FAF_CHECK(from % kKv8Group == 0 && n_rows % kKv8Group == 0,
+                  "Mistral5Session::export_dsa_kv_slice: kv_q8 requires ", kKv8Group,
+                  "-aligned from/n_rows (got from=", from, ", n_rows=", n_rows, ")");
+    }
+    if (include_mtp) {
+        FAF_CHECK(use_mtp_, "Mistral5Session::export_dsa_kv_slice: include_mtp requested with use_mtp=false");
+        FAF_CHECK(from >= 1, "Mistral5Session::export_dsa_kv_slice: include_mtp requires from >= 1");
+    }
+    const size_t bytes = dsa_kv_slice_bytes(n_rows, include_mtp);
+    out.resize(bytes);
+    const auto &dm = model_.dims();
+    const size_t e = static_cast<size_t>(elem_bytes_);
+    const size_t kv_row = static_cast<size_t>(dm.kv_dim()) * e;
+    const size_t idx_row = static_cast<size_t>(dm.idx_dim) * e;
+    uint8_t *cur = out.data();
+    try {
+        for (int i = 0; i < dm.n_dsa; ++i) {
+            if (kv_q8_) {
+                kv_pool_->copy_kv8(st.block_table, i, cur, from + n_rows, from, dm.kv_dim(), true, stream_);
+            } else {
+                kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_k_base(i), cur, from + n_rows, from, kv_row,
+                                        true, stream_, "DSA K");
+                kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_v_base(i), cur, from + n_rows, from, kv_row,
+                                        true, stream_, "DSA V");
+            }
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_bk_base(i), cur, from + n_rows, from, idx_row, true,
+                                    stream_, "DSA k_idx");
+        }
+        if (include_mtp) {
+            const int64_t m_from = from - 1;
+            const int64_t m_to = from + n_rows - 1;
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, true, stream_, "MTP K");
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, true, stream_, "MTP V");
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_bk_base(), cur, m_to, m_from, idx_row, true, stream_, "MTP k_idx");
+        }
+        FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Mistral5Session::export_dsa_kv_slice");
+    } catch (...) {
+        (void)hipStreamSynchronize(stream_);
+        throw;
+    }
+    FAF_CHECK(static_cast<size_t>(cur - out.data()) == bytes, "Mistral5Session::export_dsa_kv_slice: wrote ",
+              cur - out.data(), " of ", bytes, " bytes");
+}
+
+void Mistral5Session::append_dsa_kv_slice(int seq, const uint8_t *slice, size_t bytes, int64_t n_rows,
+                                          bool slice_has_mtp) {
+    SeqState &st = seqs_.at(static_cast<size_t>(seq));
+    FAF_CHECK(slice != nullptr, "Mistral5Session::append_dsa_kv_slice: null slice");
+    FAF_CHECK(n_rows > 0 && st.pos + n_rows < cap_, "Mistral5Session::append_dsa_kv_slice: pos=", st.pos,
+              " + n_rows=", n_rows, " exceeds capacity ", cap_);
+    FAF_CHECK(bytes == dsa_kv_slice_bytes(n_rows, slice_has_mtp), "Mistral5Session::append_dsa_kv_slice: bytes=", bytes,
+              " != expected ", dsa_kv_slice_bytes(n_rows, slice_has_mtp));
+    if (kv_q8_) {
+        FAF_CHECK(st.pos % kKv8Group == 0 && n_rows % kKv8Group == 0,
+                  "Mistral5Session::append_dsa_kv_slice: kv_q8 requires ", kKv8Group,
+                  "-aligned pos/n_rows (got pos=", st.pos, ", n_rows=", n_rows, ")");
+    }
+    if (slice_has_mtp && use_mtp_) {
+        FAF_CHECK(st.pos >= 1, "Mistral5Session::append_dsa_kv_slice: MTP append requires pos >= 1");
+    }
+
+    const int64_t start = st.pos;
+    const int64_t end = st.pos + n_rows;
+    ensure_rows_for_write(st, (slice_has_mtp && use_mtp_ && start >= 1) ? (start - 1) : start, end);
+
+    const auto &dm = model_.dims();
+    const size_t e = static_cast<size_t>(elem_bytes_);
+    const size_t kv_row = static_cast<size_t>(dm.kv_dim()) * e;
+    const size_t idx_row = static_cast<size_t>(dm.idx_dim) * e;
+    uint8_t *cur = const_cast<uint8_t *>(slice);
+
+    for (int i = 0; i < dm.n_dsa; ++i) {
+        if (kv_q8_) {
+            kv_pool_->copy_kv8(st.block_table, i, cur, end, start, dm.kv_dim(), false, stream_);
+            auto &tail = st.kv8_tail[static_cast<size_t>(i)];
+            FAF_HIP_CHECK(hipMemsetAsync(tail.get(), 0, tail.size(), stream_), "DSA kv8_tail zero");
+        } else {
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_k_base(i), cur, end, start, kv_row, false, stream_,
+                                    "DSA K");
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_v_base(i), cur, end, start, kv_row, false, stream_,
+                                    "DSA V");
+        }
+        kv_pool_->copy_plain_kv(st.block_table, kv_pool_->attn_bk_base(i), cur, end, start, idx_row, false, stream_,
+                                "DSA k_idx");
+    }
+    if (slice_has_mtp) {
+        if (use_mtp_) {
+            const int64_t m_from = start - 1;
+            const int64_t m_to = end - 1;
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_k_base(), cur, m_to, m_from, kv_row, false, stream_, "MTP K");
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_v_base(), cur, m_to, m_from, kv_row, false, stream_, "MTP V");
+            kv_pool_->copy_plain_kv(st.block_table, kv_pool_->mtp_bk_base(), cur, m_to, m_from, idx_row, false, stream_, "MTP k_idx");
+        } else {
+            cur += static_cast<size_t>(n_rows) * (2 * kv_row + idx_row);
+        }
+    }
+    FAF_HIP_CHECK(hipStreamSynchronize(stream_), "Mistral5Session::append_dsa_kv_slice");
+    FAF_CHECK(static_cast<size_t>(cur - slice) == bytes, "Mistral5Session::append_dsa_kv_slice: read ",
+              cur - slice, " of ", bytes, " bytes");
+
+    st.pos = end;
+    st.ensured_rows = std::max(st.ensured_rows, st.pos);
+    st.mtp_pos = use_mtp_ ? std::max<int64_t>(0, st.pos - 1) : 0;
+    st.verify_pending = false;
+    st.verify_ids.clear();
+    st.mtp_step0_pos = -1;
+    st.mtp_step0_tok = -1;
+    st.imported_at = st.pos;
+}
+
 bool Mistral5Session::kv_tail_page_shared(int seq) const {
     if (!kv_pool_) return false;
     const SeqState &st = seqs_.at(static_cast<size_t>(seq));

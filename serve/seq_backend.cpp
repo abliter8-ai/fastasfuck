@@ -997,4 +997,10 @@ void SeqBackend::import_state(const HostBuffer &state, int64_t n, int64_t from) 
     arb_.run(seq_, GpuArbiter::Kind::Call, [&] { arb_.backend().import_state(seq_, state, n, from); });
 }
 
+int64_t SeqBackend::inject_engram(const std::vector<uint32_t> &card_ids) {
+    int64_t p = 0;
+    arb_.run(seq_, GpuArbiter::Kind::Call, [&] { p = arb_.backend().inject_engram(seq_, card_ids); });
+    return p;
+}
+
 }  // namespace faf

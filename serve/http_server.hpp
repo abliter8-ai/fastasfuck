@@ -55,6 +55,9 @@ struct ServerConfig {
     int64_t vision_preprocess_limit = 2;
     // chat-template: the template requests render with (default FlashNext; the Qwen4 pack takes Qwen4).
     ChatTemplate chat_template = ChatTemplate::FlashNext;
+    bool engram_memory = true;
+    int engram_top_k = 3;
+    int engram_max_tokens = 3072;
 };
 
 class HttpServer {
@@ -86,6 +89,8 @@ private:
     // engine; fill_chat_generation: the GenerationRequest's log fields, forced tool prefix, parser, thinking budget.
     struct ChatPrep;
     struct ResponsesPrep;
+    void apply_engram_routing(const std::string &user_text, GenerationRequest &gen,
+                              const std::optional<int64_t> &max_asked, bool &clamped, std::string &engram_note);
     void prepare_chat(const json::Value &body, ChatPrep &p);
     void fill_chat_generation(const httplib::Request &req, int64_t id, ChatPrep &p);
     void prepare_responses(const json::Value &body, const char *method, const std::string &path,
@@ -93,7 +98,8 @@ private:
     void save_responses_entry(const std::string &resp_id, int64_t created_at, const ResponsesRequest &rr,
                               const std::vector<int32_t> &prompt_ids, const std::vector<StoredImage> &session_images,
                               std::vector<int32_t> tokens_to_save, const GenerationResult &r,
-                              const json::Value &output_items, bool incomplete, bool resolve_prev);
+                              const json::Value &output_items, bool incomplete, bool resolve_prev,
+                              size_t engram_adj_prompt_len = 0);
     void attach_vision_plan(GenerationRequest &gen, std::vector<vision::ServedImage> &served,
                             const vision::VisionPromptPlan &plan, const char *err_param);
     // The /v1/responses vision path (the chat path's vision block, serve/vision_request.hpp): preprocess the

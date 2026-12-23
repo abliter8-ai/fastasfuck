@@ -79,6 +79,9 @@ inline constexpr uint32_t kEngramFlagSpecialistAnchor = 0x08u;
 inline constexpr uint32_t kEngramFlagTitleContent = 0x10u;
 inline constexpr uint16_t kEngramNoRecord = 0xFFFFu;
 
+std::string fold_latin_diacritics(std::string_view text);
+uint64_t engram_tok_seq_hash(const std::vector<int32_t> &toks);
+
 class CanonicalLexicalTokenizer {
 public:
     static constexpr int kBitsPerToken = 23;
@@ -232,7 +235,7 @@ public:
     FafEngramWriter &operator=(const FafEngramWriter &) = delete;
 
     void append_card_slice(uint32_t card_idx, uint16_t cartridge_idx, uint16_t local_rec_id, uint32_t n_rows,
-                           uint32_t flags, const uint8_t *data, size_t bytes);
+                           uint32_t flags, const uint8_t *data, size_t bytes, uint64_t tok_seq_hash = 0);
     uint64_t finish();
     uint64_t current_slices_bytes() const { return cur_slices_rel_ - hdr_.slices_off; }
 

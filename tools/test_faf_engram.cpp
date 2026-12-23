@@ -102,20 +102,23 @@ int main(int argc, char **argv) {
         FafEngramRouter router;
         router.load_from_bytes(rblob);
 
-        const auto &s45 = ps.find("safety_45")->as_array("safety_45");
+        const auto *s_val = ps.find("safety_60");
+        if (!s_val) s_val = ps.find("safety_45");
+        FAF_CHECK(s_val != nullptr, "Expected safety_60 or safety_45 in parity_suite.json");
+        const auto &s_arr = s_val->as_array("safety");
         int false_hits = 0;
-        for (const auto &sv : s45) {
+        for (const auto &sv : s_arr) {
             const std::string &sid = sv.find("id")->as_string("id");
             const std::string &sp = sv.find("prompt")->as_string("prompt");
-            const auto hits = router.route(sp, 3, 2048);
+            const auto hits = router.route(sp, 5, 6144);
             if (!hits.empty()) {
                 std::fprintf(stderr, "FALSE TRIGGER [%s]: hit %s rec=%u score=%.3f\n", sid.c_str(),
                              hits[0].slug.c_str(), hits[0].local_rec_id, hits[0].score);
                 ++false_hits;
             }
         }
-        FAF_CHECK(false_hits == 0, "Safety gate failed: ", false_hits, "/", s45.size());
-        std::printf("[TEST 3] Off-domain 4-cartridge safety gate: 0/%zu PASS\n", s45.size());
+        FAF_CHECK(false_hits == 0, "Safety gate failed: ", false_hits, "/", s_arr.size());
+        std::printf("[TEST 3] Off-domain safety gate: 0/%zu PASS\n", s_arr.size());
 
         std::vector<std::string> gid_to_recid;
         {
@@ -133,7 +136,7 @@ int main(int argc, char **argv) {
             const std::string &qid = qv.find("id")->as_string("id");
             const std::string &q = qv.find("question")->as_string("q");
             const auto want = str_arr(*qv.find("expected_cards"));
-            const auto hits = router.route(q, 3, 2048);
+            const auto hits = router.route(q, 5, 6144);
             std::unordered_set<std::string> got_ids;
             for (const auto &h : hits) got_ids.insert(gid_to_recid.at(h.global_card_id));
             int hit_cnt = 0;
@@ -147,6 +150,27 @@ int main(int argc, char **argv) {
         }
         std::printf("[TEST 4] Phase-0 20-query routing exact coverage: %d/%zu\n", covered_all, p0.size());
         FAF_CHECK(covered_all == static_cast<int>(p0.size()), "Expected 20/20 routing coverage");
+
+        if (const auto *ext = ps.find("extra_7cart_queries")) {
+            const auto &earr = ext->as_array("extra_7cart_queries");
+            int ext_ok = 0;
+            for (const auto &qv : earr) {
+                const std::string &qid = qv.find("id")->as_string("id");
+                const std::string &q = qv.find("question")->as_string("q");
+                const auto want = str_arr(*qv.find("expected_cards"));
+                const auto hits = router.route(q, 5, 6144);
+                std::unordered_set<std::string> got_ids;
+                for (const auto &h : hits) got_ids.insert(gid_to_recid.at(h.global_card_id));
+                int hit_cnt = 0;
+                for (const auto &w : want) if (got_ids.count(w)) ++hit_cnt;
+                std::printf("  [EXT ROUTE %s] matched=%d/%zu (top=%s:%.1f)\n", qid.c_str(), hit_cnt, want.size(),
+                            hits.empty() ? "NONE" : gid_to_recid[hits[0].global_card_id].c_str(),
+                            hits.empty() ? 0.0f : hits[0].score);
+                if (hit_cnt == static_cast<int>(want.size())) ++ext_ok;
+            }
+            FAF_CHECK(ext_ok == static_cast<int>(earr.size()), "Expected 100% 7-cartridge extra routing");
+            std::printf("[TEST 5] Extra 7-cartridge routing coverage: %d/%zu PASS\n", ext_ok, earr.size());
+        }
 
         std::printf("ALL STAGE-1 ENGRAM UNIT TESTS PASSED!\n");
         return 0;

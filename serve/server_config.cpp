@@ -489,9 +489,9 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "setting an explicit path while uncensor = off fails startup"},
         {"engram-memory", K::OnOff, 0, 0, "on",
          "native disk-resident baked engram routing & DSA KV slice injection when loaded .faf v7 carries a FAFENGRM tail"},
-        {"engram-top-k", K::Int, 1, 8, "3",
+        {"engram-top-k", K::Int, 1, 8, "5",
          "maximum number of baked engram cards injected per turn when triggered (1..8)"},
-        {"engram-max-tokens", K::Int, 256, 16384, "3072",
+        {"engram-max-tokens", K::Int, 256, 16384, "6144",
          "maximum total baked engram KV tokens injected per turn (256..16384)"},
     };
 }

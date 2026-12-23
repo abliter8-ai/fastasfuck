@@ -56,8 +56,8 @@ struct ServerConfig {
     // chat-template: the template requests render with (default FlashNext; the Qwen4 pack takes Qwen4).
     ChatTemplate chat_template = ChatTemplate::FlashNext;
     bool engram_memory = true;
-    int engram_top_k = 3;
-    int engram_max_tokens = 3072;
+    int engram_top_k = 5;
+    int engram_max_tokens = 6144;
 };
 
 class HttpServer {

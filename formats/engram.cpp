@@ -45,6 +45,49 @@ std::string to_lower_str(std::string_view s) {
     return out;
 }
 
+std::string fold_latin_diacritics_impl(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        const uint8_t b0 = static_cast<uint8_t>(s[i]);
+        if (b0 == 0xC3u && i + 1 < s.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+            if (b1 >= 0x80u && b1 <= 0xBFu) {
+                ++i;
+                if (b1 <= 0x85u) { out.push_back('A'); continue; }
+                if (b1 == 0x86u) { out += "AE"; continue; }
+                if (b1 == 0x87u) { out.push_back('C'); continue; }
+                if (b1 <= 0x8Bu) { out.push_back('E'); continue; }
+                if (b1 <= 0x8Fu) { out.push_back('I'); continue; }
+                if (b1 == 0x90u) { out.push_back('D'); continue; }
+                if (b1 == 0x91u) { out.push_back('N'); continue; }
+                if (b1 <= 0x96u || b1 == 0x98u) { out.push_back('O'); continue; }
+                if (b1 >= 0x99u && b1 <= 0x9Cu) { out.push_back('U'); continue; }
+                if (b1 == 0x9Du) { out.push_back('Y'); continue; }
+                if (b1 == 0x9Eu) { out += "TH"; continue; }
+                if (b1 == 0x9Fu) { out += "ss"; continue; }
+                if (b1 >= 0xA0u && b1 <= 0xA5u) { out.push_back('a'); continue; }
+                if (b1 == 0xA6u) { out += "ae"; continue; }
+                if (b1 == 0xA7u) { out.push_back('c'); continue; }
+                if (b1 <= 0xABu) { out.push_back('e'); continue; }
+                if (b1 <= 0xAFu) { out.push_back('i'); continue; }
+                if (b1 == 0xB0u) { out.push_back('d'); continue; }
+                if (b1 == 0xB1u) { out.push_back('n'); continue; }
+                if (b1 <= 0xB6u || b1 == 0xB8u) { out.push_back('o'); continue; }
+                if (b1 >= 0xB9u && b1 <= 0xBCu) { out.push_back('u'); continue; }
+                if (b1 == 0xBDu || b1 == 0xBFu) { out.push_back('y'); continue; }
+                if (b1 == 0xBEu) { out += "th"; continue; }
+                out.push_back(static_cast<char>(b0));
+                out.push_back(static_cast<char>(b1));
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(b0));
+    }
+    return out;
+}
+
+
 inline bool is_ascii_alpha(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 inline bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
 inline bool is_ascii_alnum(char c) { return is_ascii_alpha(c) || is_ascii_digit(c); }
@@ -805,6 +848,14 @@ std::string strip_non_alnum(std::string_view s) {
 
 }  // namespace
 
+std::string fold_latin_diacritics(std::string_view text) { return fold_latin_diacritics_impl(text); }
+
+uint64_t engram_tok_seq_hash(const std::vector<int32_t> &toks) {
+    if (toks.empty()) return 1ull;
+    const uint64_t h = faf_hash64(toks.data(), toks.size() * sizeof(int32_t));
+    return h ? h : 1ull;
+}
+
 uint32_t CanonicalLexicalTokenizer::blake2b_32(std::string_view input) {
     static constexpr uint64_t kIV[8] = {
         0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
@@ -906,8 +957,9 @@ int32_t CanonicalLexicalTokenizer::hash_piece(std::string_view lower_piece) {
 }
 
 std::vector<int32_t> CanonicalLexicalTokenizer::encode(std::string_view text) {
+    const std::string folded = fold_latin_diacritics_impl(text);
     std::vector<int32_t> out;
-    for (const std::string_view raw : lex_scan_raw(text)) {
+    for (const std::string_view raw : lex_scan_raw(folded)) {
         const std::string_view clean = (raw.front() == '-') ? rstrip_chars(raw, "./") : strip_chars(raw, "./-");
         if (clean.empty()) continue;
         if (clean.size() == 1 && is_ascii_alpha(clean[0])) continue;
@@ -1111,7 +1163,8 @@ bool FafEngramRouter::is_single_common_word(std::string_view w) const {
 }
 
 bool FafEngramRouter::is_common_or_stdlib_word(std::string_view term) const {
-    const std::string raw_low = to_lower_str(strip_chars(term, "`'\"()[]{},;: "));
+    const std::string folded = fold_latin_diacritics_impl(term);
+    const std::string raw_low = to_lower_str(strip_chars(folded, "`'\"()[]{},;: "));
     if (stop_words_.count(raw_low)) return true;
     const std::string_view w = strip_chars(raw_low, "./-");
     if (w.size() < 3 || stop_words_.count(w)) return true;
@@ -1170,9 +1223,13 @@ bool FafEngramRouter::is_common_or_stdlib_word(std::string_view term) const {
         }
     }
 
-    if (w.find(".hermes") != std::string_view::npos || w.find("eurokitty") != std::string_view::npos ||
-        w.find("craft-") != std::string_view::npos) {
-        return false;
+    static const char *const kDomainCompoundAllow[] = {
+        ".hermes", "eurokitty", "craft-", "iron-proxy", "seed-gate",
+        "vibe-training", "failure-cluster", "godel-machine", "darwin-godel",
+        "huxley-godel", "green-context", "green-contexts",
+    };
+    for (const char *pat : kDomainCompoundAllow) {
+        if (w.find(pat) != std::string_view::npos) return false;
     }
 
     auto split_check = [&](bool is_slash, char delim) -> std::pair<bool, bool> {
@@ -1216,7 +1273,8 @@ bool FafEngramRouter::is_common_or_stdlib_word(std::string_view term) const {
 
 bool FafEngramRouter::has_unmatched_typo_candidate(std::string_view prompt) const {
     if (all_anchors_.empty()) return false;
-    auto pcs = word_pieces_scan(prompt);
+    const std::string folded = fold_latin_diacritics_impl(prompt);
+    auto pcs = word_pieces_scan(folded);
     const size_t start = pcs.size() > 256 ? (pcs.size() - 256) : 0;
     std::vector<std::string> words;
     for (size_t i = start; i < pcs.size(); ++i) {
@@ -1242,7 +1300,8 @@ bool FafEngramRouter::has_unmatched_typo_candidate(std::string_view prompt) cons
 std::vector<std::pair<std::string, std::string>> FafEngramRouter::fuzzy_recover_anchors(const CartRuntime &c,
                                                                                         std::string_view raw_text) const {
     if (c.anchors.empty()) return {};
-    auto pcs = word_pieces_scan(raw_text);
+    const std::string folded = fold_latin_diacritics_impl(raw_text);
+    auto pcs = word_pieces_scan(folded);
     const size_t w_cap = c.info.max_window_tokens > 0 ? c.info.max_window_tokens : 256;
     const size_t start = pcs.size() > w_cap ? (pcs.size() - w_cap) : 0;
     std::vector<std::string> words;
@@ -1545,16 +1604,28 @@ std::vector<EngramRouteHit> FafEngramRouter::route(std::string_view user_text, i
 
     const float top_global = cands.front().score;
     std::vector<bool> picked(cands.size(), false);
-    std::vector<bool> cart_picked(carts_.size(), false);
     std::vector<Cand> ordered;
+    ordered.reserve(cands.size());
 
-    for (size_t i = 0; i < cands.size(); ++i) {
-        const auto &cd = cands[i];
-        if (!cart_picked[cd.c_idx] && (cd.score >= top_global * 0.06f || ordered.empty())) {
-            cart_picked[cd.c_idx] = true;
-            picked[i] = true;
-            ordered.push_back(cd);
+    const uint32_t primary_c_idx = cands[0].c_idx;
+    ordered.push_back(cands[0]);
+    picked[0] = true;
+
+    size_t sec_i = cands.size();
+    const float sec_floor = std::max(12.0f, top_global * 0.07f);
+    for (size_t i = 1; i < cands.size(); ++i) {
+        if (cands[i].c_idx != primary_c_idx && cands[i].specialist && cands[i].score >= sec_floor) {
+            sec_i = i;
+            break;
         }
+    }
+    if (sec_i < cands.size()) {
+        if (cands.size() >= 2 && cands[1].c_idx == primary_c_idx && cands[1].score >= top_global * 0.50f && top_k >= 3) {
+            ordered.push_back(cands[1]);
+            picked[1] = true;
+        }
+        ordered.push_back(cands[sec_i]);
+        picked[sec_i] = true;
     }
     for (size_t i = 0; i < cands.size(); ++i) {
         if (!picked[i]) ordered.push_back(cands[i]);
@@ -1567,7 +1638,7 @@ std::vector<EngramRouteHit> FafEngramRouter::route(std::string_view user_text, i
         const auto &c = carts_[cd.c_idx];
         const uint32_t gid = c.info.card_start + cd.local_id;
         const uint32_t n_rows = (card_rows && gid < card_rows->size()) ? (*card_rows)[gid] : 0;
-        if (max_tokens > 0 && n_rows > 0 && used_toks + static_cast<int>(n_rows) > max_tokens) continue;
+        if (!out.empty() && max_tokens > 0 && n_rows > 0 && used_toks + static_cast<int>(n_rows) > max_tokens) continue;
         EngramRouteHit h;
         h.global_card_id = gid;
         h.cartridge_idx = cd.c_idx;
@@ -1733,7 +1804,8 @@ FafEngramWriter::~FafEngramWriter() {
 }
 
 void FafEngramWriter::append_card_slice(uint32_t card_idx, uint16_t cartridge_idx, uint16_t local_rec_id,
-                                          uint32_t n_rows, uint32_t flags, const uint8_t *data, size_t bytes) {
+                                          uint32_t n_rows, uint32_t flags, const uint8_t *data, size_t bytes,
+                                          uint64_t tok_seq_hash) {
     FAF_CHECK(!finished_ && fd_ >= 0, "FafEngramWriter: append after finish");
     FAF_CHECK(card_idx < cards_.size(), "FafEngramWriter: bad card index ", card_idx);
     FAF_CHECK(cur_slices_rel_ % kEngramSliceAlign == 0, "FafEngramWriter: unaligned slice cursor");
@@ -1745,6 +1817,7 @@ void FafEngramWriter::append_card_slice(uint32_t card_idx, uint16_t cartridge_id
     e.local_rec_id = local_rec_id;
     e.flags = flags;
     e.slice_hash = (bytes > 0) ? faf_hash64(data, bytes) : 0;
+    e.reserved0 = tok_seq_hash;
 
     if (bytes > 0) {
         io::pwrite_all(fd_, data, bytes, e.slice_rel_off, "FafEngramWriter card slice");

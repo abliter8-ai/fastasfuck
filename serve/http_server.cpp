@@ -584,13 +584,25 @@ void HttpServer::apply_engram_routing(const std::string &user_text, GenerationRe
     const int64_t hlen = static_cast<int64_t>(store->header_ids().size());
     gen.engram_tokens = hlen + slice_rows;
 
+    const std::string closing_text =
+        "\nApply the reference notes above where directly relevant to the user's question; "
+        "combine them with your own reasoning and calculations, and ignore unrelated notes.";
+    const std::vector<int32_t> closing_ids = tok_.encode(closing_text, {{0, closing_text.size()}});
+    const std::vector<int32_t> nl_ids = tok_.encode("\n", {{0, 1}});
     const int32_t bos_id = tok_.id_of("<s>");
     const int32_t sys_open_id = tok_.id_of("[SYSTEM_PROMPT]");
     const int32_t sys_close_id = static_cast<int32_t>(store->header().sys_close_id);
     if (gen.prompt.size() >= 2 && gen.prompt[0] == bos_id && gen.prompt[1] == sys_open_id) {
+        std::vector<int32_t> prefix = closing_ids;
+        prefix.insert(prefix.end(), nl_ids.begin(), nl_ids.end());
+        prefix.insert(prefix.end(), nl_ids.begin(), nl_ids.end());
         gen.prompt.erase(gen.prompt.begin(), gen.prompt.begin() + 2);
+        gen.prompt.insert(gen.prompt.begin(), prefix.begin(), prefix.end());
     } else if (!gen.prompt.empty() && gen.prompt[0] == bos_id) {
-        gen.prompt[0] = sys_close_id;
+        std::vector<int32_t> prefix = closing_ids;
+        prefix.push_back(sys_close_id);
+        gen.prompt.erase(gen.prompt.begin());
+        gen.prompt.insert(gen.prompt.begin(), prefix.begin(), prefix.end());
     }
     gen.max_tokens = clamp_max_tokens(max_asked, static_cast<int64_t>(gen.prompt.size()) + gen.engram_tokens,
                                       engine_.capacity(), clamped);

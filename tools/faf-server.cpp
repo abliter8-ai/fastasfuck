@@ -16,6 +16,10 @@
 #include "runtime/mistral5.hpp"
 #include "serve/engine.hpp"
 #include "serve/http_server.hpp"
+#ifdef FAF_HAVE_KITTYCART_FFI
+#include "kittycart.h"
+#endif
+#include <sys/stat.h>
 #include "serve/json.hpp"
 #include "serve/lm_head_lora.hpp"
 #include "serve/log.hpp"
@@ -1192,9 +1196,24 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
         slog(LogLevel::Debug, "startup: uncensor on (%s, hidden=%lld, layers=%zu)", uncensor_spec_path.c_str(),
              (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
     }
+    cfg.engram_mode = settings.text("engram-mode");
+    std::string engram_sidecar = settings.text("engram-sidecar"); if (engram_sidecar == "none") engram_sidecar.clear();
+    std::string engram_map_sidecar = settings.text("engram-map-sidecar"); if (engram_map_sidecar == "none") engram_map_sidecar.clear();
+    std::string kittycart_dir = settings.text("kittycart-dir"); if (kittycart_dir == "none") kittycart_dir.clear();
+    std::string kittycart_feel = settings.text("kittycart-feel"); if (kittycart_feel == "none") kittycart_feel.clear();
+    std::string engram_receipt_jsonl = settings.text("engram-receipt-jsonl"); if (engram_receipt_jsonl == "none") engram_receipt_jsonl.clear();
     if (cfg.engram_memory) {
         const FafFile &wf = model.weights().file();
-        if (wf.has_engram()) {
+        if (!engram_sidecar.empty()) {
+            struct stat st{};
+            FAF_CHECK(stat(engram_sidecar.c_str(), &st) == 0 && st.st_size > 0, "Cannot stat --engram-sidecar: ", engram_sidecar);
+            backend.enable_engram(engram_sidecar, 0, static_cast<uint64_t>(st.st_size));
+            const auto *es = backend.engram_store();
+            slog(LogLevel::Info,
+                 "startup: DETACHED engram sidecar ON: %s (%u cartridges, %u cards, %.2f GiB, 0 B embedded in base .faf)",
+                 engram_sidecar.c_str(), es->header().n_cartridges, es->header().n_cards,
+                 static_cast<double>(st.st_size) / (1ull << 30));
+        } else if (wf.has_engram()) {
             backend.enable_engram(weights, wf.engram_offset(), wf.engram_bytes());
             const auto *es = backend.engram_store();
             slog(LogLevel::Info,
@@ -1204,8 +1223,67 @@ int run_mistral5(const ServerSettings &settings, const std::string &weights, con
                  static_cast<double>(wf.engram_bytes()) / (1ull << 30), cfg.engram_top_k, cfg.engram_max_tokens,
                  es->header().router_bytes / (1024.0 * 1024.0));
         } else {
-            slog(LogLevel::Info, "startup: engram memory ON (model has no FAFENGRM tail; routing inactive)");
+            slog(LogLevel::Info, "startup: engram memory ON (no embedded FAFENGRM tail; checking sidecars)");
         }
+        if (!engram_map_sidecar.empty()) {
+            std::ifstream mf(engram_map_sidecar, std::ios::binary);
+            FAF_CHECK(mf.is_open(), "Cannot open --engram-map-sidecar: ", engram_map_sidecar);
+            char magic[8] = {};
+            mf.read(magic, 8);
+            struct stat st{};
+            FAF_CHECK(stat(engram_map_sidecar.c_str(), &st) == 0, "Cannot stat map sidecar");
+            uint64_t off = 0, len = static_cast<uint64_t>(st.st_size);
+            if (std::string(magic, 8) == "EKKV0001") {
+                uint32_t ver = 0, sec = 4096;
+                uint64_t m_off = 4096, m_len = 0;
+                mf.read(reinterpret_cast<char *>(&ver), 4);
+                mf.read(reinterpret_cast<char *>(&sec), 4);
+                mf.read(reinterpret_cast<char *>(&m_off), 8);
+                mf.read(reinterpret_cast<char *>(&m_len), 8);
+                mf.seekg(static_cast<std::streamoff>(m_off));
+                std::string m_json(m_len, '\0');
+                mf.read(m_json.data(), static_cast<std::streamsize>(m_len));
+                json::Value mv = json::Value::parse(m_json);
+                off = static_cast<uint64_t>(mv.find("fafengram_offset")->as_double("fafengram_offset"));
+                len = static_cast<uint64_t>(mv.find("fafengram_bytes")->as_double("fafengram_bytes"));
+                if (const json::Value *wsha = mv.find("weights_sha256"); wsha && wsha->is_string()) {
+                    cfg.weights_sha256 = wsha->as_string("weights_sha256");
+                }
+                if (const json::Value *eid = mv.find("engine_id"); eid && eid->is_string()) {
+                    cfg.engine_id = eid->as_string("engine_id");
+                }
+                if (const json::Value *sls = mv.find("slices"); sls && sls->is_array()) {
+                    uint32_t idx = 0;
+                    for (const auto &sl : sls->as_array("slices")) {
+                        if (const json::Value *idv = sl.find("id"); idv && idv->is_string()) {
+                            cfg.map_id_to_gid[idv->as_string("id")] = idx;
+                        }
+                        ++idx;
+                    }
+                }
+            }
+            backend.enable_map_engram(engram_map_sidecar, off, len);
+            cfg.map_engram_store = backend.map_engram_store();
+            slog(LogLevel::Info, "startup: Type-2 Subsystem Map sidecar ON: %s (%u maps, %.3f GiB)",
+                 engram_map_sidecar.c_str(), cfg.map_engram_store->header().n_cards,
+                 static_cast<double>(len) / (1ull << 30));
+        }
+#ifdef FAF_HAVE_KITTYCART_FFI
+        if (!kittycart_dir.empty()) {
+            cfg.kc_stack = kc_stack_open(
+                kittycart_dir.c_str(),
+                kittycart_feel.empty() ? nullptr : kittycart_feel.c_str(),
+                1.0f,
+                engram_map_sidecar.empty() ? nullptr : engram_map_sidecar.c_str(),
+                cfg.engram_mode.c_str(),
+                static_cast<uint32_t>(cfg.engram_top_k),
+                engram_receipt_jsonl.empty() ? nullptr : engram_receipt_jsonl.c_str());
+            FAF_CHECK(cfg.kc_stack != nullptr, "kc_stack_open failed for ", kittycart_dir);
+            slog(LogLevel::Info, "startup: kittyCart Rust FFI core ON: dir=%s feel=%s mode=%s",
+                 kittycart_dir.c_str(), kittycart_feel.empty() ? "none" : kittycart_feel.c_str(),
+                 cfg.engram_mode.c_str());
+        }
+#endif
     } else {
         slog(LogLevel::Info, "startup: engram memory OFF (--engram-memory off)");
     }

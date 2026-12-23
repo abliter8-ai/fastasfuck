@@ -493,6 +493,18 @@ std::vector<ConfigOption> faf_server_options(const std::string &models_dir) {
          "maximum number of baked engram cards injected per turn when triggered (1..8)"},
         {"engram-max-tokens", K::Int, 256, 16384, "6144",
          "maximum total baked engram KV tokens injected per turn (256..16384)"},
+        {"engram-sidecar", K::Text, 0, 0, "none",
+         "path to detached standalone verbatim FAFENGRM sidecar (keeps base weights unmodified)"},
+        {"engram-map-sidecar", K::Text, 0, 0, "none",
+         "path to detached EKKV0001/FAFENGRM Type-2 Subsystem Reference Map sidecar"},
+        {"kittycart-dir", K::Text, 0, 0, "none",
+         "directory of .ekcart v2 packs routed via Rust kittycart-ffi"},
+        {"kittycart-feel", K::Text, 0, 0, "none",
+         "path to de-identified Type-3 architectKitty.ekcart posture pack"},
+        {"engram-mode", K::Text, 0, 0, "auto",
+         "default delivery mode: off|stock|text|full-kv|hybrid-map|hybrid-map+t3|auto"},
+        {"engram-receipt-jsonl", K::Text, 0, 0, "none",
+         "optional JSONL file sink for kittyCart runtime receipts"},
     };
 }
 

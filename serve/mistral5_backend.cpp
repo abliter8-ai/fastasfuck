@@ -572,21 +572,62 @@ void Mistral5Backend::enable_engram(const std::string &faf_path, uint64_t engram
     engram_store_ = std::move(store);
 }
 
+void Mistral5Backend::enable_map_engram(const std::string &path, uint64_t engram_offset, uint64_t engram_bytes) {
+    auto store = std::make_unique<FafEngramStore>();
+    store->open(path, engram_offset, engram_bytes);
+    const auto &eh = store->header();
+    const bool hdr_q8 = (eh.flags & kEngramFlagKvQ8) != 0;
+    FAF_CHECK(hdr_q8 == session_->kv_q8(),
+              "Mistral5Backend::enable_map_engram: kv_q8 mismatch");
+    if (mtp_) {
+        FAF_CHECK((eh.flags & kEngramFlagHasMtp) != 0,
+                  "Mistral5Backend::enable_map_engram: server MTP ON but map sidecar lacks MTP states");
+    }
+    if (header_state_buf_.empty()) {
+        const auto &hids = store->header_ids();
+        FAF_CHECK(!hids.empty(), "Mistral5Backend::enable_map_engram: empty shared header_ids");
+        const int64_t hlen = static_cast<int64_t>(hids.size());
+        session_->reset(0);
+        const int64_t chunk_sz = session_->max_tokens();
+        for (size_t off = 0; off < hids.size(); off += static_cast<size_t>(chunk_sz)) {
+            const size_t n = std::min(static_cast<size_t>(chunk_sz), hids.size() - off);
+            std::vector<int32_t> chunk(hids.begin() + static_cast<ptrdiff_t>(off),
+                                       hids.begin() + static_cast<ptrdiff_t>(off + n));
+            (void)session_->forward(chunk, 0, 0);
+        }
+        Mistral5Snapshot snap = session_->make_snapshot(0);
+        HostBuffer buf;
+        buf.resize(session_->state_bytes(hlen, 0));
+        session_->export_state(0, snap, buf.data(), buf.size(), 0);
+        session_->reset(0);
+        header_state_buf_ = std::move(buf);
+    } else if (engram_store_) {
+        FAF_CHECK(store->header_ids() == engram_store_->header_ids(),
+                  "Mistral5Backend::enable_map_engram: header_ids mismatch vs engram_store_");
+    }
+    map_engram_store_ = std::move(store);
+}
+
 int64_t Mistral5Backend::inject_engram(int seq, const std::vector<uint32_t> &card_ids) {
     check_seq(seq, "inject_engram");
     FAF_CHECK(has_engram(), "Mistral5Backend::inject_engram: engram store not enabled");
-    const auto &eh = engram_store_->header();
-    const int64_t hlen = static_cast<int64_t>(engram_store_->header_ids().size());
+    const FafEngramStore *hdr_store = engram_store_ ? engram_store_.get() : map_engram_store_.get();
+    const auto &eh = hdr_store->header();
+    const int64_t hlen = static_cast<int64_t>(hdr_store->header_ids().size());
     const bool slice_has_mtp = (eh.flags & kEngramFlagHasMtp) != 0;
     FAF_CHECK(!mtp_ || slice_has_mtp, "Mistral5Backend::inject_engram: server MTP ON but baked slices lack MTP states");
 
     session_->import_state(seq, header_state_buf_.data(), header_state_buf_.size(), hlen, 0);
     std::vector<uint8_t> slice_buf;
-    const auto &cards = engram_store_->cards();
-    for (uint32_t gid : card_ids) {
-        FAF_CHECK(gid < cards.size(), "Mistral5Backend::inject_engram: invalid card id ", gid);
+    for (uint32_t raw_gid : card_ids) {
+        const bool is_map = (raw_gid & kMapEngramIdBit) != 0;
+        const uint32_t gid = is_map ? (raw_gid & ~kMapEngramIdBit) : raw_gid;
+        const FafEngramStore *st = is_map ? map_engram_store_.get() : engram_store_.get();
+        FAF_CHECK(st != nullptr, "Mistral5Backend::inject_engram: target store missing for is_map=", is_map ? 1 : 0);
+        const auto &cards = st->cards();
+        FAF_CHECK(gid < cards.size(), "Mistral5Backend::inject_engram: invalid card id ", gid, " (is_map=", is_map ? 1 : 0, ")");
         const auto &entry = cards[gid];
-        engram_store_->read_card_slice(gid, slice_buf);
+        st->read_card_slice(gid, slice_buf);
         session_->append_dsa_kv_slice(seq, slice_buf.data(), slice_buf.size(),
                                       static_cast<int64_t>(entry.n_rows), slice_has_mtp);
     }

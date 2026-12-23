@@ -280,7 +280,14 @@ add_library(faf_serve STATIC
 target_include_directories(faf_serve PUBLIC "${CMAKE_SOURCE_DIR}")
 target_include_directories(faf_serve SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/cpp-httplib"
                                              "${CMAKE_SOURCE_DIR}/third_party/stb")
-target_link_libraries(faf_serve PUBLIC faf_formats Threads::Threads faf_stb_impl faf_webp)
+set(KITTYCART_ROOT "/ip603/kittyCart" CACHE PATH "Path to kittyCart Rust workspace")
+if(EXISTS "${KITTYCART_ROOT}/target/release/libkittycart_ffi.a")
+    target_include_directories(faf_serve PUBLIC "${KITTYCART_ROOT}/crates/kittycart-ffi/include")
+    target_compile_definitions(faf_serve PUBLIC FAF_HAVE_KITTYCART_FFI=1)
+    target_link_libraries(faf_serve PUBLIC faf_formats Threads::Threads faf_stb_impl faf_webp "${KITTYCART_ROOT}/target/release/libkittycart_ffi.a" dl m)
+else()
+    target_link_libraries(faf_serve PUBLIC faf_formats Threads::Threads faf_stb_impl faf_webp)
+endif()
 
 # The vendored stb implementations, compiled once (third_party/stb/README.md). The test-only define
 # additionally compiles stb_image_write's (the tests' encode side; the engine never links it).

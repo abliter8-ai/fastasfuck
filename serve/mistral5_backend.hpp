@@ -144,8 +144,11 @@ public:
 
     std::string describe() const override;
 
+    static constexpr uint32_t kMapEngramIdBit = 0x80000000u;
     void enable_engram(const std::string &faf_path, uint64_t engram_offset, uint64_t engram_bytes);
-    bool has_engram() const override { return engram_store_ != nullptr && !header_state_buf_.empty(); }
+    void enable_map_engram(const std::string &path, uint64_t engram_offset, uint64_t engram_bytes);
+    const FafEngramStore *map_engram_store() const { return map_engram_store_.get(); }
+    bool has_engram() const override { return (engram_store_ != nullptr || map_engram_store_ != nullptr) && !header_state_buf_.empty(); }
     const FafEngramStore *engram_store() const override { return engram_store_.get(); }
     int64_t inject_engram(const std::vector<uint32_t> &card_ids) override { return inject_engram(0, card_ids); }
     int64_t inject_engram(int seq, const std::vector<uint32_t> &card_ids) override;
@@ -170,6 +173,7 @@ private:
     std::vector<std::vector<Mistral5Snapshot>> snapshots_;
     std::vector<std::vector<bool>> snap_valid_;
     std::unique_ptr<FafEngramStore> engram_store_;
+    std::unique_ptr<FafEngramStore> map_engram_store_;
     HostBuffer header_state_buf_;
 };
 

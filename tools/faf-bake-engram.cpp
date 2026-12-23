@@ -44,6 +44,7 @@ struct CliOpts {
     bool dry_run = false;
     bool verify_mtp_slice = false;
     bool attach_only = false;
+    bool sidecar_only = false;
 };
 
 CliOpts parse_cli(int argc, char **argv) {
@@ -67,6 +68,7 @@ CliOpts parse_cli(int argc, char **argv) {
         else if (a == "--dry-run") o.dry_run = true;
         else if (a == "--verify-mtp-slice") o.verify_mtp_slice = true;
         else if (a == "--attach-only") o.attach_only = true;
+        else if (a == "--sidecar-only") o.sidecar_only = true;
         else FAF_FAIL("Unknown option: ", a);
     }
     return o;
@@ -705,6 +707,11 @@ int main(int argc, char **argv) {
         const uint64_t written_bytes = writer.finish();
         FAF_CHECK(written_bytes <= max_engram_bytes, "Finished engram blob exceeds --max-engram-gib=",
                   opts.max_engram_gib, " GiB limit: ", written_bytes);
+        if (opts.sidecar_only) {
+            log_progress_line(opts.progress_log,
+                              "[BAKE] --sidecar-only DONE! Standalone blob (" + std::to_string(written_bytes) + " B) at " + opts.out_engram);
+            return 0;
+        }
         log_progress_line(opts.progress_log,
                           "[BAKE] Finished engram blob (" + std::to_string(written_bytes) + " B). Attaching onto " +
                               opts.weights + " -> " + opts.out_faf);

@@ -1,4 +1,9 @@
 #include "serve/http_server.hpp"
+#include <cctype>
+#include <cstring>
+#ifdef FAF_HAVE_KITTYCART_FFI
+#include "kittycart.h"
+#endif
 
 #include "common/check.hpp"
 #include "serve/anthropic_api.hpp"
@@ -316,6 +321,8 @@ struct HttpServer::ChatPrep {
     std::string format_row;   // the debug request line's response_format, if one was asked
     std::string vision_note;  // the debug request line's images, if the request carried any
     std::string engram_note;  // the debug request line's baked engram cards, if triggered
+    std::map<std::string, std::string> kc_headers;
+    std::string kc_receipt_json;
     std::shared_ptr<json::Value> tools;  // the request's tools (gen.parser.tools), outliving it inside the engine
 };
 
@@ -327,6 +334,8 @@ struct HttpServer::ResponsesPrep {
     std::vector<StoredImage> session_images;
     std::vector<int32_t> prompt_ids;
     size_t engram_adj_prompt_len = 0;
+    std::map<std::string, std::string> kc_headers;
+    std::string kc_receipt_json;
     std::shared_ptr<json::Value> tools = std::make_shared<json::Value>();
 };
 
@@ -615,6 +624,286 @@ void HttpServer::apply_engram_routing(const std::string &user_text, GenerationRe
     engram_note += ")";
 }
 
+static std::string kc_req_header(const httplib::Request &req, const char *name) {
+    auto it = req.headers.find(name);
+    if (it != req.headers.end() && !it->second.empty()) return it->second;
+    const size_t nlen = std::strlen(name);
+    for (const auto &kv : req.headers) {
+        if (kv.first.size() == nlen) {
+            bool eq = true;
+            for (size_t i = 0; i < nlen; ++i) {
+                if (std::tolower(static_cast<unsigned char>(kv.first[i])) !=
+                    std::tolower(static_cast<unsigned char>(name[i]))) { eq = false; break; }
+            }
+            if (eq) return kv.second;
+        }
+    }
+    return {};
+}
+
+static bool kc_is_strict_prompt(const std::string &u) {
+    std::string low = u;
+    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+    return low.find("return only valid python") != std::string::npos ||
+           low.find("return valid python") != std::string::npos ||
+           low.find("return only valid json") != std::string::npos ||
+           low.find("output only valid json") != std::string::npos ||
+           low.find("raw json only") != std::string::npos ||
+           low.find("json only") != std::string::npos ||
+           low.rfind("write a python function", 0) == 0 ||
+           low.rfind("write a javascript function", 0) == 0 ||
+           low.rfind("write a rust function", 0) == 0;
+}
+
+static void kc_splice_into_system(const Tokenizer &tok, GenerationRequest &gen,
+                                  int32_t sys_close_id, const std::string &prefix_text,
+                                  bool strip_bos_for_kv) {
+    const std::vector<int32_t> p_ids = tok.encode(prefix_text, {{0, prefix_text.size()}});
+    const std::vector<int32_t> nl_ids = tok.encode("\n", {{0, 1}});
+    const int32_t bos_id = tok.id_of("<s>");
+    const int32_t sys_open_id = tok.id_of("[SYSTEM_PROMPT]");
+    if (strip_bos_for_kv) {
+        if (gen.prompt.size() >= 2 && gen.prompt[0] == bos_id && gen.prompt[1] == sys_open_id) {
+            std::vector<int32_t> prefix = p_ids;
+            prefix.insert(prefix.end(), nl_ids.begin(), nl_ids.end());
+            prefix.insert(prefix.end(), nl_ids.begin(), nl_ids.end());
+            gen.prompt.erase(gen.prompt.begin(), gen.prompt.begin() + 2);
+            gen.prompt.insert(gen.prompt.begin(), prefix.begin(), prefix.end());
+        } else if (!gen.prompt.empty() && gen.prompt[0] == bos_id) {
+            std::vector<int32_t> prefix = p_ids;
+            prefix.push_back(sys_close_id);
+            gen.prompt.erase(gen.prompt.begin());
+            gen.prompt.insert(gen.prompt.begin(), prefix.begin(), prefix.end());
+        }
+    } else {
+        if (gen.prompt.size() >= 2 && gen.prompt[0] == bos_id && gen.prompt[1] == sys_open_id) {
+            std::vector<int32_t> insert_ids = p_ids;
+            insert_ids.insert(insert_ids.end(), nl_ids.begin(), nl_ids.end());
+            insert_ids.insert(insert_ids.end(), nl_ids.begin(), nl_ids.end());
+            gen.prompt.insert(gen.prompt.begin() + 2, insert_ids.begin(), insert_ids.end());
+        } else if (!gen.prompt.empty() && gen.prompt[0] == bos_id) {
+            std::vector<int32_t> insert_ids;
+            insert_ids.push_back(sys_open_id);
+            insert_ids.insert(insert_ids.end(), p_ids.begin(), p_ids.end());
+            insert_ids.push_back(sys_close_id);
+            gen.prompt.insert(gen.prompt.begin() + 1, insert_ids.begin(), insert_ids.end());
+        }
+    }
+}
+
+void HttpServer::apply_kittycart_routing(const std::string &user_text, const httplib::Request &req,
+                                         bool strict_req, GenerationRequest &gen,
+                                         const std::optional<int64_t> &max_asked, bool &clamped,
+                                         std::string &engram_note, std::map<std::string, std::string> &kc_headers,
+                                         std::string &receipt_json) {
+    engram_note.clear();
+    kc_headers.clear();
+    receipt_json.clear();
+    if (!cfg_.kc_stack) {
+        apply_engram_routing(user_text, gen, max_asked, clamped, engram_note);
+        return;
+    }
+#ifdef FAF_HAVE_KITTYCART_FFI
+    if (kc_req_header(req, "X-KittyCart-No-Cache") == "1") {
+        gen.one_shot = true;
+    }
+    std::string mode = kc_req_header(req, "X-KittyCart-Mode");
+    if (mode.empty()) mode = cfg_.engram_mode;
+    if (mode == "auto") mode = cfg_.map_engram_store ? "hybrid-map+t3" : "text";
+    std::string scope = kc_req_header(req, "X-KittyCart-Scope");
+    if (scope.empty()) scope = "public";
+    std::string oracle = kc_req_header(req, "X-KittyCart-Oracle-Cards");
+    uint32_t top_m = (mode == "full-kv" || mode == "text") ? static_cast<uint32_t>(cfg_.engram_top_k) : 2u;
+
+    auto *handle = static_cast<KcStackHandle *>(cfg_.kc_stack);
+    char *raw = kc_stack_route_json(handle, user_text.c_str(), mode.c_str(), scope.c_str(),
+                                    oracle.empty() ? nullptr : oracle.c_str(), top_m,
+                                    strict_req ? 1 : 0, -1.0f);
+    if (!raw) return;
+    std::string dec_str(raw);
+    kc_string_free(raw);
+
+    const json::Value d = json::Value::parse(dec_str);
+    auto jstr = [&](const char *k) -> std::string {
+        const json::Value *v = d.find(k);
+        return (v && v->is_string()) ? v->as_string(k) : std::string();
+    };
+    const std::string receipt_id = jstr("receipt_id");
+    const std::string route_mode = jstr("route_mode");
+    const std::string map_id = jstr("map_id");
+    const bool feel_active = d.find("feel_active") && d.find("feel_active")->as_bool("feel_active");
+    const bool feel_gated_off = d.find("feel_gated_off") && d.find("feel_gated_off")->as_bool("feel_gated_off");
+    const std::string feel_tier = jstr("feel_tier");
+    const double router_us = d.find("router_microseconds") ? d.find("router_microseconds")->as_double("router_microseconds") : 0.0;
+    const double io_us = d.find("io_microseconds") ? d.find("io_microseconds")->as_double("io_microseconds") : 0.0;
+    const std::string ctx_block = jstr("context_block");
+    const std::string rev = jstr("revision");
+
+    std::vector<std::string> delivered_ids;
+    std::vector<std::pair<std::string, size_t>> hit_refs;
+    std::vector<std::string> hit_texts;
+    std::vector<std::string> hit_dates;
+    if (const json::Value *hits = d.find("hits"); hits && hits->is_array()) {
+        for (const auto &h : hits->as_array("hits")) {
+            std::string rid = h.find("record_id") ? h.find("record_id")->as_string("record_id") : "";
+            std::string sl = h.find("slug") ? h.find("slug")->as_string("slug") : "";
+            size_t ridx = h.find("record_index") ? static_cast<size_t>(h.find("record_index")->as_double("record_index")) : 0;
+            std::string txt = h.find("text") ? h.find("text")->as_string("text") : "";
+            std::string sdt = h.find("snapshot_date") ? h.find("snapshot_date")->as_string("snapshot_date") : "";
+            if (!rid.empty()) {
+                delivered_ids.push_back(rid);
+                hit_refs.push_back({sl, ridx});
+                hit_texts.push_back(txt);
+                hit_dates.push_back(sdt);
+            }
+        }
+    }
+
+    const FafEngramStore *base_store = engine_.backend().engram_store();
+    const FafEngramStore *map_store = cfg_.map_engram_store;
+    const int32_t sys_close_id = base_store ? static_cast<int32_t>(base_store->header().sys_close_id)
+                               : (map_store ? static_cast<int32_t>(map_store->header().sys_close_id) : 18);
+    const std::string closing_text =
+        "\nApply the reference notes above where directly relevant to the user's question; "
+        "combine them with your own reasoning and calculations, and ignore unrelated notes.";
+
+    bool injected_kv = false;
+    int64_t kv_rows = 0;
+
+    if (mode == "off" || mode == "stock") {
+        // Zero injection
+    } else if (mode == "text") {
+        if (!ctx_block.empty()) {
+            kc_splice_into_system(tok_, gen, sys_close_id, ctx_block, false);
+            gen.max_tokens = clamp_max_tokens(max_asked, static_cast<int64_t>(gen.prompt.size()),
+                                              engine_.capacity(), clamped);
+            engram_note = "text " + std::to_string(delivered_ids.size()) + " cards";
+        }
+    } else if (mode == "full-kv" && base_store) {
+        const auto &carts = base_store->router().cartridges();
+        const auto &cards = base_store->cards();
+        int64_t slice_rows = 0;
+        gen.engram_cards.clear();
+        for (size_t i = 0; i < hit_refs.size(); ++i) {
+            for (const auto &ci : carts) {
+                if (ci.slug == hit_refs[i].first && hit_refs[i].second < ci.card_count) {
+                    const uint32_t gid = ci.card_start + static_cast<uint32_t>(hit_refs[i].second);
+                    if (gid < cards.size()) {
+                        if (slice_rows + static_cast<int64_t>(cards[gid].n_rows) <= cfg_.engram_max_tokens || i == 0) {
+                            gen.engram_cards.push_back(gid);
+                            slice_rows += static_cast<int64_t>(cards[gid].n_rows);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (!gen.engram_cards.empty()) {
+            injected_kv = true;
+            kv_rows = slice_rows;
+            gen.engram_tokens = static_cast<int64_t>(base_store->header_ids().size()) + slice_rows;
+            kc_splice_into_system(tok_, gen, sys_close_id, closing_text, true);
+            gen.max_tokens = clamp_max_tokens(max_asked, static_cast<int64_t>(gen.prompt.size()) + gen.engram_tokens,
+                                              engine_.capacity(), clamped);
+            engram_note = "full-kv " + std::to_string(gen.engram_cards.size()) + " cards " + std::to_string(slice_rows) + " tok";
+        }
+    } else if (mode == "hybrid-map" || mode == "hybrid-map+t3") {
+        std::string extra_text;
+        if (feel_active && !feel_gated_off) {
+            size_t fp0 = ctx_block.find("<kittycart_active_feel>");
+            size_t fp1 = ctx_block.find("</kittycart_active_feel>");
+            if (fp0 != std::string::npos && fp1 != std::string::npos && fp1 > fp0) {
+                extra_text += ctx_block.substr(fp0, (fp1 - fp0) + std::strlen("</kittycart_active_feel>")) + "\n\n";
+            }
+        }
+        if (!hit_texts.empty()) {
+            extra_text += "<kittycart_verified_reference>\nAuthoritative Type-1 reference specs. Quote exact identifiers, ports, and flags verbatim from here.\n\n";
+            for (size_t i = 0; i < hit_texts.size(); ++i) {
+                if (i > 0) extra_text += "\n---\n";
+                if (!hit_dates[i].empty() && hit_dates[i] != "unknown") extra_text += "[verified: " + hit_dates[i] + "] ";
+                extra_text += hit_texts[i];
+            }
+            extra_text += "\n</kittycart_verified_reference>";
+        }
+        auto mit = cfg_.map_id_to_gid.find(map_id);
+        if (map_store && !map_id.empty() && mit != cfg_.map_id_to_gid.end()) {
+            const uint32_t m_idx = mit->second;
+            if (m_idx < map_store->cards().size()) {
+                injected_kv = true;
+                kv_rows = static_cast<int64_t>(map_store->cards()[m_idx].n_rows);
+                gen.engram_cards = { 0x80000000u | m_idx };
+                gen.engram_tokens = static_cast<int64_t>(map_store->header_ids().size()) + kv_rows;
+                std::string prefix = closing_text + (extra_text.empty() ? "" : ("\n\n" + extra_text));
+                kc_splice_into_system(tok_, gen, sys_close_id, prefix, true);
+                gen.max_tokens = clamp_max_tokens(max_asked, static_cast<int64_t>(gen.prompt.size()) + gen.engram_tokens,
+                                                  engine_.capacity(), clamped);
+                engram_note = mode + " map=" + map_id + " (" + std::to_string(kv_rows) + " tok) + " + std::to_string(hit_texts.size()) + " cards";
+            }
+        }
+        if (!injected_kv && !ctx_block.empty()) {
+            kc_splice_into_system(tok_, gen, sys_close_id, ctx_block, false);
+            gen.max_tokens = clamp_max_tokens(max_asked, static_cast<int64_t>(gen.prompt.size()),
+                                              engine_.capacity(), clamped);
+            engram_note = mode + "(text-fb) " + std::to_string(hit_texts.size()) + " cards";
+        }
+    }
+
+    std::string hits_hdr;
+    for (size_t i = 0; i < delivered_ids.size(); ++i) {
+        if (i > 0) hits_hdr += ",";
+        hits_hdr += delivered_ids[i];
+    }
+    if (hits_hdr.empty()) hits_hdr = "none";
+
+    kc_headers["X-KittyCart-Receipt"] = receipt_id;
+    kc_headers["X-KittyCart-Mode"] = mode;
+    kc_headers["X-KittyCart-Route-Mode"] = route_mode;
+    kc_headers["X-KittyCart-Hits"] = hits_hdr;
+    kc_headers["X-KittyCart-Map"] = map_id.empty() ? "none" : map_id;
+    kc_headers["X-KittyCart-Feel"] = feel_active ? feel_tier : "off";
+    kc_headers["X-KittyCart-Router-Us"] = std::to_string(router_us);
+    kc_headers["X-KittyCart-IO-Us"] = std::to_string(io_us);
+
+    json::Value rcpt = json::Value::object();
+    rcpt.set("receipt_id", json::Value::string(receipt_id));
+    rcpt.set("timestamp_unix_ms", json::Value::integer(unix_now() * 1000));
+    rcpt.set("revision", json::Value::string(rev));
+    rcpt.set("scope", json::Value::string(scope));
+    rcpt.set("engine_id", json::Value::string(cfg_.engine_id));
+    rcpt.set("weights_sha256", json::Value::string(cfg_.weights_sha256));
+    rcpt.set("mode", json::Value::string(mode));
+    rcpt.set("route_mode", json::Value::string(route_mode));
+    if (!map_id.empty()) rcpt.set("map_id", json::Value::string(map_id));
+    else rcpt.set("map_id", json::Value());
+    json::Value darr = json::Value::array();
+    for (const auto &id_s : delivered_ids) darr.push(json::Value::string(id_s));
+    rcpt.set("delivered_cards", std::move(darr));
+    if (const json::Value *rej = d.find("rejected_alternatives")) rcpt.set("rejected_alternatives", *rej);
+    else rcpt.set("rejected_alternatives", json::Value::array());
+    rcpt.set("filter_reasons", json::Value::array());
+    rcpt.set("fuzzy_snaps", json::Value::array());
+    rcpt.set("feel_active", json::Value::boolean(feel_active));
+    rcpt.set("feel_gated_off", json::Value::boolean(feel_gated_off));
+    rcpt.set("feel_tier", json::Value::string(feel_active ? feel_tier : "off"));
+    rcpt.set("router_us", json::Value::number(router_us));
+    rcpt.set("nvme_read_us", json::Value::number(io_us));
+    rcpt.set("prefill_tokens", json::Value::integer(static_cast<int64_t>(gen.prompt.size()) + kv_rows));
+    rcpt.set("prefix_cached_tokens", json::Value::integer(0));
+    rcpt.set("completion_tokens", json::Value::integer(0));
+    rcpt.set("first_server_tok_ms", json::Value::number(0.0));
+    rcpt.set("first_visible_tok_ms", json::Value::number(0.0));
+    rcpt.set("total_ms", json::Value::number(0.0));
+    rcpt.set("guided_lookup_used", json::Value::boolean(false));
+    rcpt.set("guided_lookup_ids", json::Value::array());
+    receipt_json = rcpt.dump();
+    kc_stack_record_receipt_json(handle, receipt_json.c_str());
+#else
+    (void)req; (void)strict_req;
+    apply_engram_routing(user_text, gen, max_asked, clamped, engram_note);
+#endif
+}
+
+
 void HttpServer::prepare_responses(const json::Value &body, const char *method, const std::string &path,
                                    const std::string &remote_addr, int64_t id, bool stream_override,
                                    ResponsesPrep &p) {
@@ -672,8 +961,9 @@ void HttpServer::prepare_responses(const json::Value &body, const char *method, 
         const bool has_vision = !gen.image_pos3.empty();
         if (!has_vision && !p.is_continuation) {
             std::string engram_note;
-            apply_engram_routing(extract_last_user_text_responses(rr.input_items), gen, rr.max_output_tokens,
-                                 clamped, engram_note);
+            if (!cfg_.kc_stack)
+                apply_engram_routing(extract_last_user_text_responses(rr.input_items), gen, rr.max_output_tokens,
+                                     clamped, engram_note);
             if (!gen.engram_cards.empty()) {
                 p.engram_adj_prompt_len = gen.prompt.size();
                 if (log_enabled(LogLevel::Debug)) gen.log.detail.push_back(log_str("engram", engram_note));
@@ -870,7 +1160,7 @@ void HttpServer::prepare_chat(const json::Value &body, ChatPrep &p) {
             throw ApiError(400, e.what(), "messages");
         }
     } else {
-        apply_engram_routing(extract_last_user_text_chat(cr.messages), gen, cr.max_tokens, clamped, p.engram_note);
+        if (!cfg_.kc_stack) apply_engram_routing(extract_last_user_text_chat(cr.messages), gen, cr.max_tokens, clamped, p.engram_note);
     }
 }
 
@@ -930,11 +1220,32 @@ void HttpServer::fill_chat_generation(const httplib::Request &req, int64_t id, C
 }
 
 void HttpServer::routes() {
+#ifdef FAF_HAVE_KITTYCART_FFI
+    svr_->Get(R"(/v1/kittycart/receipts/([A-Za-z0-9_-]+))", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!cfg_.kc_stack) {
+            return send_error(res, 404, "kittyCart receipts not enabled", "not_found");
+        }
+        const std::string rid = req.matches[1];
+        char *raw = kc_stack_get_receipt_json(static_cast<KcStackHandle *>(cfg_.kc_stack), rid.c_str());
+        if (!raw) {
+            return send_error(res, 404, "receipt not found: " + rid, "not_found");
+        }
+        std::string body(raw);
+        kc_string_free(raw);
+        res.set_content(std::move(body), "application/json");
+    });
+#endif
     svr_->Post("/v1/chat/completions", [this](const httplib::Request &req, httplib::Response &res) {
         const int64_t id = ++next_id_;
         ChatPrep p;
         try {
             prepare_chat(parse_json_body(req.body), p);
+            if (cfg_.kc_stack && p.gen.image_pos3.empty()) {
+                std::string u_txt = extract_last_user_text_chat(p.cr.messages);
+                bool is_strict = kc_is_strict_prompt(u_txt) || p.cr.tool_choice_required || !p.format_row.empty();
+                apply_kittycart_routing(u_txt, req, is_strict, p.gen, p.cr.max_tokens, p.clamped, p.engram_note, p.kc_headers, p.kc_receipt_json);
+            }
+            for (const auto &hk : p.kc_headers) res.set_header(hk.first, hk.second);
         } catch (const ApiError &e) {
             log_error(id, req, e.status, e.what());
             return send_error(res, e.status, e.what(), e.type, e.param, e.code);
@@ -1123,6 +1434,12 @@ void HttpServer::routes() {
         ChatPrep p;
         try {
             prepare_chat(anthropic_to_chat(parse_json_body(req.body)), p);
+            if (cfg_.kc_stack && p.gen.image_pos3.empty()) {
+                std::string u_txt = extract_last_user_text_chat(p.cr.messages);
+                bool is_strict = kc_is_strict_prompt(u_txt) || p.cr.tool_choice_required || !p.format_row.empty();
+                apply_kittycart_routing(u_txt, req, is_strict, p.gen, p.cr.max_tokens, p.clamped, p.engram_note, p.kc_headers, p.kc_receipt_json);
+            }
+            for (const auto &hk : p.kc_headers) res.set_header(hk.first, hk.second);
         } catch (const ApiError &e) {
             log_error(id, req, e.status, e.what());
             return send_anthropic_error(res, e.status, e.what());
@@ -1230,6 +1547,15 @@ void HttpServer::routes() {
         try {
             prepare_responses(parse_json_body(req.body), req.method.c_str(), req.path, req.remote_addr, id,
                               /*stream_override=*/false, p);
+            if (cfg_.kc_stack && p.gen.image_pos3.empty() && !p.is_continuation && p.rr.generate) {
+                bool cl = false;
+                std::string en_note;
+                std::string u_txt = extract_last_user_text_responses(p.rr.input_items);
+                bool is_strict = kc_is_strict_prompt(u_txt);
+                apply_kittycart_routing(u_txt, req, is_strict, p.gen, p.rr.max_output_tokens, cl, en_note, p.kc_headers, p.kc_receipt_json);
+                if (!p.gen.engram_cards.empty()) p.engram_adj_prompt_len = p.gen.prompt.size();
+            }
+            for (const auto &hk : p.kc_headers) res.set_header(hk.first, hk.second);
         } catch (const ApiError &e) {
             log_error(id, req, e.status, e.what());
             return send_error(res, e.status, e.what(), e.type, e.param, e.code);

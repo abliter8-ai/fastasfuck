@@ -12,6 +12,8 @@
 #include "serve/response_store.hpp"
 #include "serve/grammar_cache.hpp"
 #include "serve/tokenizer.hpp"
+#include <map>
+#include <unordered_map>
 #include "serve/vision_request.hpp"
 
 #include <atomic>
@@ -58,6 +60,12 @@ struct ServerConfig {
     bool engram_memory = true;
     int engram_top_k = 5;
     int engram_max_tokens = 6144;
+    std::string engram_mode = "auto";
+    void *kc_stack = nullptr;
+    const FafEngramStore *map_engram_store = nullptr;
+    std::unordered_map<std::string, uint32_t> map_id_to_gid;
+    std::string engine_id = "faf-2.1.0";
+    std::string weights_sha256;
 };
 
 class HttpServer {
@@ -91,6 +99,11 @@ private:
     struct ResponsesPrep;
     void apply_engram_routing(const std::string &user_text, GenerationRequest &gen,
                               const std::optional<int64_t> &max_asked, bool &clamped, std::string &engram_note);
+    void apply_kittycart_routing(const std::string &user_text, const httplib::Request &req,
+                                 bool strict_req, GenerationRequest &gen,
+                                 const std::optional<int64_t> &max_asked, bool &clamped,
+                                 std::string &engram_note, std::map<std::string, std::string> &kc_headers,
+                                 std::string &receipt_json);
     void prepare_chat(const json::Value &body, ChatPrep &p);
     void fill_chat_generation(const httplib::Request &req, int64_t id, ChatPrep &p);
     void prepare_responses(const json::Value &body, const char *method, const std::string &path,

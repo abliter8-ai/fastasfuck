@@ -7,6 +7,7 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "common/log.hpp"
+#include "kernels/linear_fitq2.hpp"
 #include "kernels/linear_ht4.hpp"
 #include "kernels/linear_q4.hpp"
 #include "kernels/linear_q5.hpp"
@@ -15,6 +16,7 @@
 #include "kernels/linear_wmma.hpp"
 #include "kernels/moe_grouped.hpp"
 #include "kernels/panel16.hpp"
+#include "runtime/fitq2_device.hpp"
 #include "runtime/mxfp4_device.hpp"
 #include "runtime/q4_device.hpp"
 #include "runtime/q5_device.hpp"
@@ -30,27 +32,29 @@
 namespace faf {
 
 struct QWeightView {
-    int bits = 0;  // 4, 5, 6, 8, 10 (HT4), or 11 (MXFP4); 0 = not loaded
+    int bits = 0;  // 4, 5, 6, 8, 10 (HT4), 11 (MXFP4), or 12 (FITQ2); 0 = not loaded
     Q4DeviceView q4;
     Q8DeviceView q8;
     Q6DeviceView q6;
     Q5DeviceView q5;
     kernels::Ht4DeviceView ht4;
     Mxfp4DeviceView mxfp4;
+    Fitq2DeviceView fitq2;
     int64_t N() const {
-        return bits == 8 ? q8.N : bits == 6 ? q6.N : bits == 5 ? q5.N : bits == 10 ? ht4.N : bits == 11 ? mxfp4.N : q4.N;
+        return bits == 8 ? q8.N : bits == 6 ? q6.N : bits == 5 ? q5.N : bits == 10 ? ht4.N : bits == 11 ? mxfp4.N : bits == 12 ? fitq2.N : q4.N;
     }
     int64_t K() const {
-        return bits == 8 ? q8.K : bits == 6 ? q6.K : bits == 5 ? q5.K : bits == 10 ? ht4.K : bits == 11 ? mxfp4.K : q4.K;
+        return bits == 8 ? q8.K : bits == 6 ? q6.K : bits == 5 ? q5.K : bits == 10 ? ht4.K : bits == 11 ? mxfp4.K : bits == 12 ? fitq2.K : q4.K;
     }
 };
 
-inline QWeightView qweight(const Q4DeviceView &v) { return {4, v, {}, {}, {}, {}, {}}; }
-inline QWeightView qweight(const Q8DeviceView &v) { return {8, {}, v, {}, {}, {}, {}}; }
-inline QWeightView qweight(const Q6DeviceView &v) { return {6, {}, {}, v, {}, {}, {}}; }
-inline QWeightView qweight(const Q5DeviceView &v) { return {5, {}, {}, {}, v, {}, {}}; }
-inline QWeightView qweight(const kernels::Ht4DeviceView &v) { return {10, {}, {}, {}, {}, v, {}}; }
-inline QWeightView qweight(const Mxfp4DeviceView &v) { return {11, {}, {}, {}, {}, {}, v}; }
+inline QWeightView qweight(const Q4DeviceView &v) { return {4, v, {}, {}, {}, {}, {}, {}}; }
+inline QWeightView qweight(const Q8DeviceView &v) { return {8, {}, v, {}, {}, {}, {}, {}}; }
+inline QWeightView qweight(const Q6DeviceView &v) { return {6, {}, {}, v, {}, {}, {}, {}}; }
+inline QWeightView qweight(const Q5DeviceView &v) { return {5, {}, {}, {}, v, {}, {}, {}}; }
+inline QWeightView qweight(const kernels::Ht4DeviceView &v) { return {10, {}, {}, {}, {}, v, {}, {}}; }
+inline QWeightView qweight(const Mxfp4DeviceView &v) { return {11, {}, {}, {}, {}, {}, v, {}}; }
+inline QWeightView qweight(const Fitq2DeviceView &v) { return {12, {}, {}, {}, {}, {}, {}, v}; }
 
 // Returns a non-owning zero-copy slice of w's rows [row0, row0 + num_rows).
 inline QWeightView slice_rows(const QWeightView &w, int64_t row0, int64_t num_rows) {
@@ -115,6 +119,22 @@ inline QWeightView slice_rows(const QWeightView &w, int64_t row0, int64_t num_ro
             FAF_CHECK(reinterpret_cast<uintptr_t>(w.ht4.q + q_byte_offset) % 16 == 0,
                         "slice_rows: HT4 q slice not 16-byte aligned");
             return qweight(kernels::Ht4DeviceView{w.ht4.q + q_byte_offset, w.ht4.su, w.ht4.sv + row0, num_rows, K});
+        }
+        case 12: {
+            FAF_CHECK(w.fitq2.n_parts == 1 && w.fitq2.experts == 0 && (row0 % 128) == 0 && (num_rows % 128) == 0,
+                      "slice_rows: FITQ2 requires single-part 128-row-aligned slice");
+            const Fitq2PartDesc &d0 = w.fitq2.host_parts[0];
+            const int64_t K = w.fitq2.K;
+            const uint64_t q_byte_offset = static_cast<uint64_t>(row0 / 16) * static_cast<uint64_t>(K / 16) * d0.words_u32 * 4ull;
+            Fitq2DeviceView sv_view = w.fitq2;
+            sv_view.q = w.fitq2.q + d0.q_off + q_byte_offset;
+            sv_view.sv = w.fitq2.sv ? (w.fitq2.sv + row0) : nullptr;
+            sv_view.srow = w.fitq2.srow + row0;
+            sv_view.N = num_rows;
+            sv_view.host_parts[0].q_off = 0;
+            sv_view.host_parts[0].row_off = 0;
+            sv_view.host_parts[0].rows = static_cast<uint32_t>(num_rows);
+            return qweight(sv_view);
         }
         default:
             FAF_FAIL("slice_rows: unsupported weight bits ", w.bits);
@@ -211,6 +231,10 @@ inline void linear_qw(const void *x, const QWeightView &w, void *y, int64_t M, A
 // to M*K / M*N as needed; every other format ignores sc and takes the dispatch above.
 inline void linear_qw(const void *x, const QWeightView &w, void *y, kernels::Ht4Scratch &sc, int64_t M, Act act,
                       Act out_act, hipStream_t stream) {
+    if (w.bits == 12) {
+        kernels::linear_fitq2(x, w.fitq2, y, sc, M, act, out_act, stream);
+        return;
+    }
     if (w.bits != 10) return linear_qw(x, w, y, M, act, out_act, stream);
     sc.ensure_x(M * w.ht4.K);
     if (M <= 64) sc.ensure_y(M * w.ht4.N);

@@ -15,7 +15,7 @@
 namespace faf {
 
 enum class FafEncoding : uint8_t { Q4RowMajor = 1, Q4ChunkMajor = 2, BF16 = 3, F32 = 4, I64 = 5, Q8RowMajor = 6,
-                                  Q8ChunkMajor = 7, Q6RowMajor = 8, Q5RowMajor = 9, HT4 = 10, MXFP4 = 11 };
+                                  Q8ChunkMajor = 7, Q6RowMajor = 8, Q5RowMajor = 9, HT4 = 10, MXFP4 = 11, FITQ2 = 12 };
 enum class FafRole : uint8_t { Data = 0, Q = 1, Scale = 2, Min = 3, Su = 4, Sv = 5 };
 const char *faf_encoding_name(FafEncoding e);
 const char *faf_role_name(FafRole r);
@@ -23,7 +23,7 @@ const char *faf_role_name(FafRole r);
 // v2 added Q8RowMajor, v3 Q8ChunkMajor, v4 Q6RowMajor and Q5RowMajor, v5 HT4 (Q + Su + Sv components,
 // 4-bit Hadamard-trellis weights, kernels/linear_ht4.hpp), v6 MXFP4 (Q + Scale components, OCP FP4 E2M1
 // + UE8M0 block-32 scales); the reader also accepts v1-v5 files (subsets).
-constexpr uint32_t kFafVersion = 6, kFafOldestVersion = 1;
+constexpr uint32_t kFafVersion = 7, kFafOldestVersion = 1;
 constexpr size_t kFafHeaderBytes = 128, kFafTensorAlign = 4096, kFafComponentAlign = 256;
 
 struct FafPart {

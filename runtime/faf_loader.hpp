@@ -44,6 +44,7 @@ public:
     Q5DeviceView q5(const std::string &name, const std::vector<int64_t> &shape) const;
     kernels::Ht4DeviceView ht4(const std::string &name, const std::vector<int64_t> &shape) const;
     Mxfp4DeviceView mxfp4(const std::string &name, const std::vector<int64_t> &shape) const;
+    Fitq2DeviceView fitq2(const std::string &name, const std::vector<int64_t> &shape) const;
     // A dense projection stored as Q4, Q5, Q6, Q8 row-major, HT4, or MXFP4, whichever the file has.
     QWeightView qw(const std::string &name, const std::vector<int64_t> &shape) const;
     Q4ChunkMajorView q4_chunk_major(const std::string &name, const std::vector<int64_t> &shape) const;

@@ -107,6 +107,7 @@ const char *faf_encoding_name(FafEncoding e) {
     case FafEncoding::Q5RowMajor: return "q5";
     case FafEncoding::HT4: return "ht4";
     case FafEncoding::MXFP4: return "mxfp4";
+    case FafEncoding::FITQ2: return "fitq2";
     }
     return "unknown";
 }
@@ -136,6 +137,7 @@ std::string faf_layout_token(const FafTensor &t) {
     case FafEncoding::Q8ChunkMajor: return with_g("q8");
     case FafEncoding::HT4: return "ht4";
     case FafEncoding::MXFP4: return "mxfp4";
+    case FafEncoding::FITQ2: return "fitq2";
     case FafEncoding::BF16: return "bf16";
     case FafEncoding::F32: return "f32";
     case FafEncoding::I64: return "i64";
@@ -330,6 +332,17 @@ std::vector<FafComponent> faf_components(const FafTensor &t) {
         FAF_CHECK(t.group_size == 32 && K % 32 == 0, "faf tensor '", t.name, "': mxfp4 with K = ", K,
                     ", group size ", t.group_size, " (expected group_size=32 and K % 32 == 0)");
         return {comp(FafRole::Q, N * (K / 2)), comp(FafRole::Scale, N * (K / 32))};
+    }
+    case FafEncoding::FITQ2: {  // Native FITQ 2.0 trellis codes (variable-rate dense/concat/MoE)
+        FAF_CHECK(t.shape.size() == 2, "faf tensor '", t.name, "': fitq2 needs shape [N, K], got ", shape_str(t.shape));
+        const int64_t N = t.shape[0], K = t.shape[1];
+        const int64_t P = t.experts > 0 ? t.experts : std::max<int64_t>(1, static_cast<int64_t>(t.parts.size()));
+        FAF_CHECK(N % 128 == 0 && K % 128 == 0, "faf tensor '", t.name, "': fitq2 needs N % 128 == 0 and K % 128 == 0, got ",
+                    shape_str(t.shape));
+        FAF_CHECK(t.group_size > 0 && (t.group_size % 16) == 0, "faf tensor '", t.name,
+                    "': fitq2 group_size (total Q bytes) must be > 0 and 16-byte aligned, got ", t.group_size);
+        return {comp(FafRole::Q, t.group_size), comp(FafRole::Su, P * K * 4), comp(FafRole::Sv, N * 4),
+                comp(FafRole::Scale, N * 4), comp(FafRole::Min, P * 32)};
     }
     case FafEncoding::BF16:
     case FafEncoding::F32:

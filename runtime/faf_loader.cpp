@@ -153,6 +153,33 @@ Mxfp4DeviceView FafDevice::mxfp4(const std::string &name, const std::vector<int6
             static_cast<const uint8_t *>(ptr(t, FafRole::Scale)), shape[0], shape[1], t.group_size};
 }
 
+Fitq2DeviceView FafDevice::fitq2(const std::string &name, const std::vector<int64_t> &shape) const {
+    const FafTensor &t = tensor(name, FafEncoding::FITQ2, shape);
+    const int32_t n_parts =
+        static_cast<int32_t>(t.experts > 0 ? t.experts : std::max<int64_t>(1, static_cast<int64_t>(t.parts.size())));
+    Fitq2DeviceView v;
+    v.q = static_cast<const uint8_t *>(ptr(t, FafRole::Q));
+    v.su = static_cast<const float *>(ptr(t, FafRole::Su));
+    v.sv = static_cast<const float *>(ptr(t, FafRole::Sv));
+    v.srow = static_cast<const float *>(ptr(t, FafRole::Scale));
+    v.parts = static_cast<const Fitq2PartDesc *>(ptr(t, FafRole::Min));
+    v.N = shape[0];
+    v.K = shape[1];
+    v.n_parts = n_parts;
+    v.experts = static_cast<int32_t>(t.experts);
+    const auto *host_p = static_cast<const Fitq2PartDesc *>(file_->data(t, FafRole::Min));
+    if (n_parts <= 4) {
+        for (int32_t i = 0; i < n_parts; ++i) v.host_parts[static_cast<size_t>(i)] = host_p[i];
+    }
+    bool fast4 = (n_parts > 0);
+    for (int32_t i = 0; i < n_parts && fast4; ++i) {
+        const int32_t cid = host_p[i].code_id;
+        fast4 = (cid == 10325 || cid == 2030 || cid == 10235 || cid == 4);
+    }
+    v.fast_moe_codes = fast4;
+    return v;
+}
+
 QWeightView FafDevice::qw(const std::string &name, const std::vector<int64_t> &shape) const {
     const FafTensor &t = file_->get(name);
     switch (t.encoding) {
@@ -162,6 +189,7 @@ QWeightView FafDevice::qw(const std::string &name, const std::vector<int64_t> &s
         case FafEncoding::Q5RowMajor: return qweight(q5(name, shape));
         case FafEncoding::HT4: return qweight(ht4(name, shape));
         case FafEncoding::MXFP4: return qweight(mxfp4(name, shape));
+        case FafEncoding::FITQ2: return qweight(fitq2(name, shape));
         default:
             FAF_FAIL("FafDevice: '", name, "' in '", file_->path(), "' is ", faf_encoding_name(t.encoding), " ",
                        list_str(t.shape),

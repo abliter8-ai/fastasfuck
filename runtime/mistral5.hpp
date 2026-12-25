@@ -11,6 +11,7 @@
 #include "kernels/embedding.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/linear_ht4.hpp"
+#include "kernels/moe_fitq2.hpp"
 #include "kernels/logits_bias.hpp"
 #include "kernels/logits_topk.hpp"
 #include "kernels/mtp_pick.hpp"
@@ -20,6 +21,7 @@
 #include "runtime/gdn_branch_cache.hpp"
 #include "runtime/head_build.hpp"
 #include "runtime/kv_page_pool.hpp"
+#include "runtime/fitq2_device.hpp"
 #include "runtime/mxfp4_device.hpp"
 #include "runtime/prefill_profile.hpp"
 #include "runtime/q4_device.hpp"
@@ -130,6 +132,8 @@ public:
         QWeightView moe_up_proj;
         QWeightView shared_w1, shared_w2;
         Mxfp4DeviceView experts_w1, experts_w2;
+        Fitq2DeviceView fitq2_experts_w1, fitq2_experts_w2;
+        bool experts_is_fitq2 = false;
     };
 
     struct MtpHead {
@@ -403,6 +407,7 @@ private:
     void run_moe_ffn(const Mistral5Model::Block &b, const void *s_in, const void *f_in, void *out, int64_t T,
                      bool shared_from_rot = false, bool routed_already_run = false);
     void run_linear(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act);
+    void run_linear_sc(const void *x, const QWeightView &w, void *y, int64_t M, kernels::Act out_act, kernels::Ht4Scratch &sc);
     void run_embedding_lookup(const int32_t *ids, int64_t n, void *out, int64_t copies = 1, int64_t out_ts = 0);
     void run_mtp_body(int seq, int32_t token_id, int64_t step);
     void ensure_draft2s_ws(int64_t max_T, int64_t max_V, int64_t max_R, int32_t max_cap);
@@ -426,6 +431,7 @@ private:
 
     // Shared scratch buffers
     kernels::Ht4Scratch ht4_sc_;
+    kernels::Ht4Scratch fitq2_routed_sc_;
     bool ht4_x_packed_ = false;
     DeviceBuffer<uint8_t> streams_, x_buf_, mixer_out_, routed_out_, ffn_out_, s_in_buf_;
     DeviceBuffer<uint8_t> gdp_proj_, gdp_qkv_, gdp_db_, gdp_out_, gdp_normed_;

@@ -169,6 +169,10 @@ add_executable(convert_mistral5 tools/convert_mistral5.cpp)
 target_sources(convert_mistral5 PRIVATE serve/json.cpp)
 target_link_libraries(convert_mistral5 PRIVATE faf_formats)
 
+add_executable(convert_mistral5_fitq2 tools/convert_mistral5_fitq2.cpp)
+target_sources(convert_mistral5_fitq2 PRIVATE serve/json.cpp)
+target_link_libraries(convert_mistral5_fitq2 PRIVATE faf_formats)
+
 add_executable(convert_ngram_table tools/convert_ngram_table.cpp)
 target_link_libraries(convert_ngram_table PRIVATE faf_formats)
 
@@ -206,7 +210,7 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/hc_wmma_q4_down.hip kernels/hc_wmma_q4_up.hip kernels/hc_wmma_q8_down.hip kernels/hc_wmma_q8_up.hip
     kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
     kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/draft2s.hip kernels/vision.hip kernels/kv8.hip
-    kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip
+    kernels/fwht.hip kernels/linear_fitq2.hip kernels/linear_ht4.hip kernels/moe_fitq2.hip kernels/moe_ht4.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/attention_mqa_tiled.hip
     kernels/clamped_relu2.hip kernels/gdp.hip)
@@ -411,6 +415,9 @@ faf_add_exe(test_share_prefill faf_serve)
 faf_add_exe(test_moe_hybrid faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_moe_small_t faf_kernels faf_formats faf_runtime)
 faf_add_exe(bench_ht4 faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_fitq2_kernels faf_kernels faf_formats faf_runtime)
+faf_add_exe(bench_fitq2_wmma faf_kernels faf_formats faf_runtime)
+faf_add_exe(eval_mistral5_kld faf_serve_model)
 
 add_custom_target(tools DEPENDS
     convert_qwen4exp
@@ -446,6 +453,7 @@ add_custom_target(tests DEPENDS
     test_vision_batchable_edge_cases
     test_linear_q6
     test_wmma_decode_order
+    test_fitq2_kernels
     test_mistral5_kernels
     test_mistral5_prefill_overlap
     test_q8_experts

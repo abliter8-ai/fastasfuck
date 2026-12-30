@@ -90,4 +90,6 @@ void flow_espnet_pos_emb_f32(int64_t size, float *out, hipStream_t stream);
 // Generate sinusoidal DiT timestep embedding [2, 256] directly on GPU (zero H2D/sync).
 void flow_timestep_emb_f32(float t_val, float *out, hipStream_t stream);
 
+void flow_transpose_tc_to_ct_f32(const float *in_tc, float *out_ct, int64_t T, int64_t C, hipStream_t stream);
+
 }  // namespace faf::kernels

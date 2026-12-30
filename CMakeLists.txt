@@ -166,6 +166,9 @@ add_executable(convert_qwen4moe tools/convert_qwen4moe.cpp)
 target_sources(convert_qwen4moe PRIVATE serve/json.cpp)
 target_link_libraries(convert_qwen4moe PRIVATE faf_formats)
 
+add_executable(faf_omni_bridge tools/faf_omni_bridge.cpp)
+target_link_libraries(faf_omni_bridge PRIVATE faf_model faf_serve)
+
 add_executable(convert_qwen35moe tools/convert_qwen35moe.cpp)
 target_sources(convert_qwen35moe PRIVATE serve/json.cpp)
 target_link_libraries(convert_qwen35moe PRIVATE faf_formats)

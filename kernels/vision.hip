@@ -1100,4 +1100,179 @@ void minicpm_window4_attn(const void *qkv, void *out, int64_t num_win, int64_t h
     FAF_HIP_CHECK_LAUNCH(fn, " num_win=", num_win, " heads=", heads);
 }
 
+
+// ------------------------------------------------------------------ MiniCPM-o 5.5 audio helpers
+
+__global__ void minicpm_conv1d_k3_unfold_kernel(const uint16_t *__restrict__ in, uint16_t *__restrict__ out,
+                                                int64_t c_in, int64_t t_in, int64_t t_out, int64_t stride,
+                                                int channel_first) {
+    const int64_t k_dim = c_in * 3;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t_out * k_dim) return;
+    const int64_t to = idx / k_dim;
+    const int64_t k = idx - to * k_dim;
+    const int64_t c = k / 3;
+    const int64_t dk = k - c * 3;
+    const int64_t ti = to * stride + dk - 1;
+    if (ti < 0 || ti >= t_in) {
+        out[idx] = 0;
+        return;
+    }
+    out[idx] = channel_first ? in[c * t_in + ti] : in[ti * c_in + c];
+}
+
+template <typename T>
+__global__ void minicpm_kv_append_kernel(const T *__restrict__ qkv, T *__restrict__ k_cache, T *__restrict__ v_cache,
+                                         int64_t t_new, int64_t past_len, int64_t d) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t_new * d) return;
+    const int64_t r = idx / d;
+    const int64_t c = idx - r * d;
+    const T *row = qkv + r * (3 * d);
+    k_cache[(past_len + r) * d + c] = row[d + c];
+    v_cache[(past_len + r) * d + c] = row[2 * d + c];
+}
+
+template <typename T>
+__global__ void minicpm_whisper_kv_attn_kernel(const T *__restrict__ qkv, const T *__restrict__ k_cache,
+                                               const T *__restrict__ v_cache, T *__restrict__ out,
+                                               int64_t total_kv, int64_t heads, int64_t hd, float scale) {
+    const int64_t r = (int64_t)blockIdx.x;
+    const int64_t h = (int64_t)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    const int64_t d = heads * hd;
+    const int64_t h_off = h * hd;
+    const T *q_row = qkv + r * (3 * d) + h_off;
+
+    // hd == 64 -> 2 floats per lane in Wave32; support up to hd <= 128 (4 floats/lane)
+    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int n_el = 0;
+    for (int64_t i = lane; i < hd; i += 32) {
+        qv[n_el++] = load_as_f32(q_row + i);
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+    for (int64_t c = 0; c < total_kv; ++c) {
+        const T *k_row = k_cache + c * d + h_off;
+        float dot = 0.0f;
+        int e = 0;
+        for (int64_t i = lane; i < hd; i += 32) {
+            dot += qv[e++] * load_as_f32(k_row + i);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor(dot, off, 32);
+        }
+        const float s = dot * scale;
+        const float m_new = (s > m) ? s : m;
+        const float alpha = expf(m - m_new);
+        const float beta = expf(s - m_new);
+        const T *v_row = v_cache + c * d + h_off;
+        e = 0;
+        for (int64_t i = lane; i < hd; i += 32) {
+            ov[e] = ov[e] * alpha + beta * load_as_f32(v_row + i);
+            ++e;
+        }
+        l = l * alpha + beta;
+        m = m_new;
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    T *o_row = out + r * d + h_off;
+    int e = 0;
+    for (int64_t i = lane; i < hd; i += 32) {
+        store_f32(o_row + i, ov[e++] * inv_l);
+    }
+}
+
+template <typename T>
+__global__ void minicpm_relu_kernel(T *__restrict__ x, int64_t n) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float v = load_as_f32(x + idx);
+    if (v < 0.0f) store_f32(x + idx, 0.0f);
+}
+
+template <typename T>
+__global__ void minicpm_avg_pool1d_kernel(const T *__restrict__ in, T *__restrict__ out,
+                                          int64_t t_out, int64_t d, int64_t step) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t_out * d) return;
+    const int64_t to = idx / d;
+    const int64_t c = idx - to * d;
+    float s = 0.0f;
+    const int64_t base = to * step;
+    for (int64_t k = 0; k < step; ++k) {
+        s += load_as_f32(in + (base + k) * d + c);
+    }
+    store_f32(out + idx, s / (float)step);
+}
+
+void minicpm_conv1d_k3_unfold(const uint16_t *in, uint16_t *out, int64_t c_in, int64_t t_in,
+                              int64_t stride, bool channel_first, hipStream_t stream) {
+    const char *fn = "minicpm_conv1d_k3_unfold";
+    FAF_CHECK(c_in >= 1 && t_in >= 1 && (stride == 1 || stride == 2), fn, ": bad dims");
+    const int64_t t_out = (t_in + stride - 1) / stride;
+    const int64_t total = t_out * c_in * 3;
+    minicpm_conv1d_k3_unfold_kernel<<<grid_for(total), kThreads, 0, stream>>>(
+        in, out, c_in, t_in, t_out, stride, channel_first ? 1 : 0);
+    FAF_HIP_CHECK_LAUNCH(fn, " t_out=", t_out);
+}
+
+void minicpm_whisper_kv_attn(const void *qkv, void *k_cache, void *v_cache, void *out,
+                             int64_t t_new, int64_t past_len, int64_t heads, int64_t hd,
+                             Act act, hipStream_t stream) {
+    const char *fn = "minicpm_whisper_kv_attn";
+    FAF_CHECK(t_new >= 1 && past_len >= 0 && heads >= 1 && hd >= 1 && hd <= 128, fn, ": bad dims");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(qkv, es, fn, "qkv");
+    check_aligned(k_cache, es, fn, "k_cache");
+    check_aligned(v_cache, es, fn, "v_cache");
+    check_aligned(out, es, fn, "out");
+    const int64_t d = heads * hd;
+    const int64_t total_kv = past_len + t_new;
+    const float scale = (float)(1.0 / std::sqrt((double)hd));
+    const dim3 grid((unsigned)t_new, (unsigned)heads);
+    if (act == Act::F32) {
+        minicpm_kv_append_kernel<float><<<grid_for(t_new * d), kThreads, 0, stream>>>(
+            (const float *)qkv, (float *)k_cache, (float *)v_cache, t_new, past_len, d);
+        minicpm_whisper_kv_attn_kernel<float><<<grid, dim3(32), 0, stream>>>(
+            (const float *)qkv, (const float *)k_cache, (const float *)v_cache, (float *)out,
+            total_kv, heads, hd, scale);
+    } else {
+        minicpm_kv_append_kernel<uint16_t><<<grid_for(t_new * d), kThreads, 0, stream>>>(
+            (const uint16_t *)qkv, (uint16_t *)k_cache, (uint16_t *)v_cache, t_new, past_len, d);
+        minicpm_whisper_kv_attn_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
+            (const uint16_t *)qkv, (const uint16_t *)k_cache, (const uint16_t *)v_cache, (uint16_t *)out,
+            total_kv, heads, hd, scale);
+    }
+    FAF_HIP_CHECK_LAUNCH(fn, " t_new=", t_new, " total_kv=", total_kv);
+}
+
+void minicpm_relu(void *x, int64_t n, Act act, hipStream_t stream) {
+    const char *fn = "minicpm_relu";
+    FAF_CHECK(n >= 1, fn, ": bad n");
+    if (act == Act::F32)
+        minicpm_relu_kernel<float><<<grid_for(n), kThreads, 0, stream>>>((float *)x, n);
+    else
+        minicpm_relu_kernel<uint16_t><<<grid_for(n), kThreads, 0, stream>>>((uint16_t *)x, n);
+    FAF_HIP_CHECK_LAUNCH(fn, " n=", n);
+}
+
+void minicpm_avg_pool1d(const void *in, void *out, int64_t t_in, int64_t d, int64_t step,
+                        Act act, hipStream_t stream) {
+    const char *fn = "minicpm_avg_pool1d";
+    FAF_CHECK(t_in >= step && step >= 1 && d >= 1, fn, ": bad dims");
+    const int64_t t_out = t_in / step;
+    const int64_t total = t_out * d;
+    if (act == Act::F32)
+        minicpm_avg_pool1d_kernel<float><<<grid_for(total), kThreads, 0, stream>>>(
+            (const float *)in, (float *)out, t_out, d, step);
+    else
+        minicpm_avg_pool1d_kernel<uint16_t><<<grid_for(total), kThreads, 0, stream>>>(
+            (const uint16_t *)in, (uint16_t *)out, t_out, d, step);
+    FAF_HIP_CHECK_LAUNCH(fn, " t_out=", t_out);
+}
+
 }  // namespace faf::kernels

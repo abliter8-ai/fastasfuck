@@ -53,6 +53,8 @@ public:
         }
     }
 
+    bool has(const std::string &name) const { return index_.find(name) != index_.end(); }
+
     const TensorInfo &info(const std::string &name) const {
         auto it = index_.find(name);
         FAF_CHECK(it != index_.end(), "convert_qwen35moe --vision: missing tensor '", name, "'");
@@ -247,6 +249,139 @@ void write_minicpm_vision_faf(const ConvertOptions &opt, const MiniCpmVisionConf
                  final_path.c_str(), tensors.size(), (double)out_bytes / (1024.0 * 1024.0), res.seconds);
 }
 
+
+VisionItem copy_conv1d_as_2d_bf16(const ShardSet &src, const std::string &name) {
+    const TensorInfo &ti = src.info(name);
+    FAF_CHECK(ti.dtype == Dtype::BF16 && ti.shape.size() == 3,
+              "convert_qwen35moe --audio: expected 3D BF16 conv weight for '", name, "'");
+    VisionItem item;
+    item.tensor.name = name;
+    item.tensor.encoding = FafEncoding::BF16;
+    item.tensor.shape = {ti.shape[0], ti.shape[1] * ti.shape[2]};
+    item.tensor.components = faf_components(item.tensor);
+    item.data.resize(ti.byte_length);
+    std::memcpy(item.data.data(), src.bytes(name), ti.byte_length);
+    return item;
+}
+
+VisionItem fuse_whisper_qkv_bias_bf16(const ShardSet &src, const std::string &prefix) {
+    const TensorInfo &tq = src.info(prefix + "q_proj.bias");
+    const TensorInfo &tv = src.info(prefix + "v_proj.bias");
+    FAF_CHECK(tq.dtype == Dtype::BF16 && tv.dtype == Dtype::BF16 && tq.shape == tv.shape && tq.shape.size() == 1,
+              "convert_qwen35moe --audio: bad q/v bias under ", prefix);
+    VisionItem item;
+    item.tensor.name = prefix + "qkv.bias";
+    item.tensor.encoding = FafEncoding::BF16;
+    item.tensor.shape = {tq.shape[0] * 3};
+    item.tensor.components = faf_components(item.tensor);
+    item.data.assign(tq.byte_length * 3, 0);
+    std::memcpy(item.data.data(), src.bytes(tq.name), tq.byte_length);
+    // middle k_proj.bias stays zero
+    std::memcpy(item.data.data() + tq.byte_length * 2, src.bytes(tv.name), tv.byte_length);
+    return item;
+}
+
+void write_minicpm_audio_faf(const ConvertOptions &opt, int64_t out_hidden_size) {
+    const std::string final_path = opt.out_dir + "/audio.faf";
+    const std::string partial = final_path + ".partial";
+    if (fs::exists(final_path)) return;
+    const ShardSet src(opt.src_dir);
+    if (!src.has("apm.conv1.weight")) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    fs::create_directories(opt.out_dir);
+
+    int64_t depth = 0;
+    while (src.has("apm.layers." + std::to_string(depth) + ".fc1.weight")) ++depth;
+    FAF_CHECK(depth > 0, "convert_qwen35moe --audio: no apm.layers found");
+
+    const TensorInfo &c1 = src.info("apm.conv1.weight");
+    const TensorInfo &pos = src.info("apm.embed_positions.weight");
+    const TensorInfo &fc1 = src.info("apm.layers.0.fc1.weight");
+    const int64_t d_model = c1.shape[0];
+    const int64_t mel_bins = c1.shape[1];
+    const int64_t ffn_dim = fc1.shape[0];
+    const int64_t max_pos = pos.shape[0];
+
+    std::vector<VisionItem> items;
+    items.reserve((size_t)(depth * 12 + 16));
+
+    items.push_back(copy_conv1d_as_2d_bf16(src, "apm.conv1.weight"));
+    items.push_back(copy_bf16(src, "apm.conv1.bias"));
+    items.push_back(copy_conv1d_as_2d_bf16(src, "apm.conv2.weight"));
+    items.push_back(copy_bf16(src, "apm.conv2.bias"));
+    items.push_back(copy_bf16(src, "apm.embed_positions.weight"));
+
+    for (int64_t i = 0; i < depth; ++i) {
+        const std::string p = "apm.layers." + std::to_string(i) + ".";
+        items.push_back(copy_bf16(src, p + "self_attn_layer_norm.weight"));
+        items.push_back(copy_bf16(src, p + "self_attn_layer_norm.bias"));
+        items.push_back(fuse_qkv_bf16(src, p + "self_attn.", "weight", true));
+        items.push_back(fuse_whisper_qkv_bias_bf16(src, p + "self_attn."));
+        items.push_back(copy_bf16(src, p + "self_attn.out_proj.weight"));
+        items.push_back(copy_bf16(src, p + "self_attn.out_proj.bias"));
+        items.push_back(copy_bf16(src, p + "final_layer_norm.weight"));
+        items.push_back(copy_bf16(src, p + "final_layer_norm.bias"));
+        items.push_back(copy_bf16(src, p + "fc1.weight"));
+        items.push_back(copy_bf16(src, p + "fc1.bias"));
+        items.push_back(copy_bf16(src, p + "fc2.weight"));
+        items.push_back(copy_bf16(src, p + "fc2.bias"));
+    }
+
+    items.push_back(copy_bf16(src, "apm.layer_norm.weight"));
+    items.push_back(copy_bf16(src, "apm.layer_norm.bias"));
+    items.push_back(copy_bf16(src, "audio_projection_layer.linear1.weight"));
+    items.push_back(copy_bf16(src, "audio_projection_layer.linear1.bias"));
+    items.push_back(copy_bf16(src, "audio_projection_layer.linear2.weight"));
+    items.push_back(copy_bf16(src, "audio_projection_layer.linear2.bias"));
+
+    std::vector<FafTensor> tensors;
+    tensors.reserve(items.size());
+    uint64_t out_bytes = 0;
+    for (const auto &it : items) {
+        tensors.push_back(it.tensor);
+        out_bytes += it.data.size();
+    }
+
+    std::map<std::string, std::string> meta = {
+        {"arch", "qwen35moe"},
+        {"kind", "audio"},
+        {"audio_family", "minicpm_whisper"},
+        {"layout", "bf16"},
+        {"source_dir", opt.src_dir},
+        {"source_fingerprint", checkpoint_fingerprint(opt.src_dir)},
+        {"converter_git", opt.git},
+        {"created", utc_now_iso()},
+        {"depth", std::to_string(depth)},
+        {"d_model", std::to_string(d_model)},
+        {"num_heads", "16"},
+        {"ffn_dim", std::to_string(ffn_dim)},
+        {"mel_bins", std::to_string(mel_bins)},
+        {"max_positions", std::to_string(max_pos)},
+        {"audio_pool_step", "5"},
+        {"out_hidden_size", std::to_string(out_hidden_size)},
+        {"layer_norm_eps", "1e-5"},
+        {"complete", "yes"},
+    };
+
+    FafWriter writer(partial, meta, tensors);
+    for (size_t i = 0; i < items.size(); ++i) {
+        writer.write(i, FafRole::Data, items[i].data.data(), items[i].data.size());
+    }
+    writer.finish();
+
+    const int threads = opt.threads > 0 ? opt.threads : (int)std::max(1u, std::thread::hardware_concurrency());
+    {
+        const FafFile check(partial);
+        FAF_CHECK(check.tensors().size() == tensors.size(), "convert_qwen35moe --audio: tensor count mismatch");
+        check.verify_hashes(threads);
+    }
+    fs::rename(partial, final_path);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "convert_qwen35moe --audio: wrote %s (%zu tensors, %.2f MiB, verified) in %.2fs\n",
+                 final_path.c_str(), tensors.size(), (double)out_bytes / (1024.0 * 1024.0), secs);
+}
+
 }  // namespace
 
 ConvertResult convert_qwen35moe(const ConvertOptions &opt, const Qwen35MoeTextConfig &text,
@@ -254,7 +389,8 @@ ConvertResult convert_qwen35moe(const ConvertOptions &opt, const Qwen35MoeTextCo
     if (opt.tower_only) {
         FAF_CHECK(opt.vision, "convert_qwen35moe --tower-only requires --vision");
         ConvertResult res;
-        write_minicpm_vision_faf(opt, vision, res);
+        if (!fs::exists(opt.out_dir + "/vision.faf")) write_minicpm_vision_faf(opt, vision, res);
+        write_minicpm_audio_faf(opt, vision.out_hidden_size);
         return res;
     }
 
@@ -278,6 +414,7 @@ ConvertResult convert_qwen35moe(const ConvertOptions &opt, const Qwen35MoeTextCo
     ConvertResult res = detail::convert_qwen4_impl(text_opt, spec);
     if (opt.vision && !opt.plan_only) {
         write_minicpm_vision_faf(opt, vision, res);
+        write_minicpm_audio_faf(opt, vision.out_hidden_size);
     }
     return res;
 }

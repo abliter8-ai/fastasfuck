@@ -69,7 +69,8 @@ public:
     // mel_dev: BF16 [mel_bins=80, t_mel] on device.
     // Returns number of pooled output audio tokens written to state.out ([n_out, out_hidden]).
     int64_t forward_chunk(const uint16_t *mel_dev, int64_t t_mel, MiniCpmAudioState &state,
-                          hipStream_t stream, const MiniCpmAudioDebug *debug = nullptr) const;
+                          hipStream_t stream, const MiniCpmAudioDebug *debug = nullptr,
+                          int64_t prefix_trim = 0, int64_t suffix_trim = 0) const;
 
 private:
     struct WhisperBlock {

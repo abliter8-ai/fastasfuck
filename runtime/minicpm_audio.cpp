@@ -116,8 +116,11 @@ MiniCpmAudioTower::MiniCpmAudioTower(const std::string &path, kernels::Act act)
 }
 
 int64_t MiniCpmAudioTower::forward_chunk(const uint16_t *mel_dev, int64_t t_mel, MiniCpmAudioState &st,
-                                         hipStream_t stream, const MiniCpmAudioDebug *debug) const {
-    const int64_t t_seq = (t_mel + 1) / 2;
+                                         hipStream_t stream, const MiniCpmAudioDebug *debug,
+                                         int64_t prefix_trim, int64_t suffix_trim) const {
+    const int64_t t_seq_raw = (t_mel + 1) / 2;
+    const int64_t t_seq = t_seq_raw - prefix_trim - suffix_trim;
+    FAF_CHECK(t_seq >= 1 && prefix_trim >= 0 && suffix_trim >= 0, "MiniCpmAudioTower: bad trim");
     if (st.past_len + t_seq > dims_.max_pos) st.past_len = 0;
     st.ensure(dims_, t_mel, act_);
 
@@ -136,8 +139,15 @@ int64_t MiniCpmAudioTower::forward_chunk(const uint16_t *mel_dev, int64_t t_mel,
                                       reinterpret_cast<uint16_t *>(st.col2.get()),
                                       d, t_mel, 2, false, stream);
     kernels::vision_linear_bias(st.col2.get(), conv2_w_, conv2_b_, st.x.get(),
-                                t_seq, d, d * 3, act_, stream);
-    kernels::vision_gelu(st.x.get(), t_seq * d, kernels::VisionGelu::Erf, act_, stream);
+                                t_seq_raw, d, d * 3, act_, stream);
+    kernels::vision_gelu(st.x.get(), t_seq_raw * d, kernels::VisionGelu::Erf, act_, stream);
+    uint8_t *x_ptr = st.x.get() + (size_t)(prefix_trim * d) * es;
+    if (prefix_trim > 0) {
+        FAF_HIP_CHECK(hipMemcpyAsync(st.proj.get(), x_ptr, (size_t)(t_seq * d) * es,
+                                     hipMemcpyDeviceToDevice, stream), "aud trim copy1");
+        FAF_HIP_CHECK(hipMemcpyAsync(st.x.get(), st.proj.get(), (size_t)(t_seq * d) * es,
+                                     hipMemcpyDeviceToDevice, stream), "aud trim copy2");
+    }
     if (debug && debug->conv2_out) {
         FAF_HIP_CHECK(hipMemcpyAsync(debug->conv2_out, st.x.get(), (size_t)(t_seq * d) * es,
                                      hipMemcpyDeviceToDevice, stream), "aud conv2 debug");

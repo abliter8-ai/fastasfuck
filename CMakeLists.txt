@@ -153,6 +153,7 @@ add_library(faf_formats STATIC
     formats/convert_common.cpp
     formats/convert_qwen4exp.cpp
     formats/convert_qwen4moe.cpp
+    formats/convert_qwen35moe.cpp
     formats/convert_mistral5.cpp)
 target_include_directories(faf_formats PUBLIC "${CMAKE_SOURCE_DIR}")
 target_link_libraries(faf_formats PUBLIC Threads::Threads)
@@ -164,6 +165,10 @@ target_link_libraries(convert_qwen4exp PRIVATE faf_formats)
 add_executable(convert_qwen4moe tools/convert_qwen4moe.cpp)
 target_sources(convert_qwen4moe PRIVATE serve/json.cpp)
 target_link_libraries(convert_qwen4moe PRIVATE faf_formats)
+
+add_executable(convert_qwen35moe tools/convert_qwen35moe.cpp)
+target_sources(convert_qwen35moe PRIVATE serve/json.cpp)
+target_link_libraries(convert_qwen35moe PRIVATE faf_formats)
 
 add_executable(convert_mistral5 tools/convert_mistral5.cpp)
 target_sources(convert_mistral5 PRIVATE serve/json.cpp)
@@ -235,7 +240,7 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(faf_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
+add_library(faf_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/qwen35moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp
     runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(faf_model PUBLIC faf_kernels faf_formats faf_runtime)
@@ -422,6 +427,7 @@ faf_add_exe(test_mtp_pick_batch faf_kernels faf_runtime)
 faf_add_exe(test_logits_lora faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_lora_layers faf_serve_model)
 faf_add_exe(test_ablit faf_serve_model)
+faf_add_exe(test_qwen35moe_parity faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_eviction faf_serve)
 faf_add_exe(test_share_prefill faf_serve)
@@ -432,6 +438,7 @@ faf_add_microbench(bench_ht4 faf_kernels faf_formats faf_runtime)
 add_custom_target(tools DEPENDS
     convert_qwen4exp
     convert_qwen4moe
+    convert_qwen35moe
     convert_mistral5
     convert_ngram_table
     inspect_faf

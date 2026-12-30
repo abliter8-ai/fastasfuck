@@ -2,6 +2,7 @@
 #include "serve/qwen_session_backend.hpp"
 #include "serve/qwen4exp_backend.hpp"
 #include "serve/qwen4moe_backend.hpp"
+#include "serve/qwen35moe_backend.hpp"
 
 #include "common/bf16.hpp"
 #include "common/check.hpp"
@@ -1063,5 +1064,6 @@ uint64_t ablit_fingerprint(const AblitSpec &spec) {
 
 template class QwenSessionBackend<Qwen4ExpTraits>;
 template class QwenSessionBackend<Qwen4MoeTraits>;
+template class QwenSessionBackend<Qwen35MoeTraits>;
 
 }  // namespace faf

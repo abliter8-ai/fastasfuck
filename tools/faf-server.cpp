@@ -23,6 +23,7 @@
 #include "serve/prompt_cache.hpp"
 #include "serve/qwen4exp_backend.hpp"
 #include "serve/qwen4moe_backend.hpp"
+#include "serve/qwen35moe_backend.hpp"
 #include "serve/mistral5_backend.hpp"
 #include "serve/server_config.hpp"
 #include "serve/tokenizer.hpp"
@@ -567,8 +568,9 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     cfg.port = (int)settings.integer("port");
     cfg.request_read_timeout_s = (int)settings.integer("request-read-timeout-s");
     constexpr bool is_qwen4_moe = std::is_same_v<ModelT, Qwen4MoeModel>;
+    constexpr bool is_qwen35_moe = std::is_same_v<ModelT, Qwen35MoeModel>;
     cfg.model_id = settings.setting("model-id").source == "default"
-                       ? (is_qwen4_moe ? "qwen4-35b-a3b" : "qwen3.8-flash-next")
+                       ? (is_qwen35_moe ? "minicpm-o-5.5" : (is_qwen4_moe ? "qwen4-35b-a3b" : "qwen3.8-flash-next"))
                        : settings.text("model-id");
     cfg.model_aliases = settings.text("model-aliases");
     cfg.uncensor_model_id = cfg.model_id + "-ablit";
@@ -602,7 +604,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     precision.gdn = parse_gdn_precision(settings.text("gdn-precision"));  // an unknown value fails startup
     precision.attention = parse_attention_precision(settings.text("attention-precision"));
     const KvFormat kv_format = parse_kv_format(settings.text("kv-cache"));  // an unknown value fails startup
-    cfg.chat_template = is_qwen4_moe ? ChatTemplate::Qwen4 : ChatTemplate::FlashNext;
+    cfg.chat_template = (is_qwen4_moe || is_qwen35_moe) ? ChatTemplate::Qwen4 : ChatTemplate::FlashNext;
     const bool use_mtp = settings.on("mtp");
     const bool draft_head_2stage = settings.on("draft-head-2stage");
     const bool lm_head_2stage = settings.on("lm-head-2stage");
@@ -636,7 +638,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const bool think_end_guard = settings.on("think-end-guard");
     const bool text_end_guard = settings.on("text-end-guard");
     const bool literal_tags =
-        settings.auto_on("literal-tags", literal_tags_default(std::is_same_v<ModelT, Qwen4MoeModel>));
+        settings.auto_on("literal-tags", literal_tags_default(std::is_same_v<ModelT, Qwen4MoeModel> || std::is_same_v<ModelT, Qwen35MoeModel>));
     const bool think_close_on_call = settings.on("think-close-on-call");
     ThinkWatch::Policy nudge_policy;
     nudge_policy.rate = settings.number("think-nudge-rate");
@@ -660,7 +662,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
 
     // Uncensor spec: always loaded so <model-id> and <model-id>-ablit are both served from one weight load.
     const std::string uncensor_preset =
-        std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
+        (std::is_same_v<ModelT, Qwen4MoeModel> || std::is_same_v<ModelT, Qwen35MoeModel>) ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
     std::string uncensor_spec_path;
     const AblitSpec ablit_spec = load_startup_ablit_spec(settings, uncensor_preset, uncensor_spec_path);
     FAF_CHECK(ablit_spec.rank == 1,
@@ -730,7 +732,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (use_mtp) preflight_mtp_calib_writable(settings, weights);
     constexpr int64_t kLmPcaRankEarly = 1024;
     if ((use_mtp && draft_head_2stage) || want_lm_rq_mode) {
-        const ActPcaTemplate pca_tmpl = is_qwen4_moe ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
+        const ActPcaTemplate pca_tmpl = (is_qwen4_moe || is_qwen35_moe) ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         preflight_act_pca_writable_if_missing(resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl), kLmPcaRankEarly);
     }
     ModelT model(weights, ngram, kernels::Act::BF16, /*allow_truncated=*/false, ngram_cache_rows, yarn_factor,
@@ -754,10 +756,14 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
              (double)model.rope_scale());
     if (full_lora) {
         const auto &D = model.dims();
-        const LoraModelSpec lspec = make_qwen4_lora_spec(
-            weights, is_qwen4_moe ? "qwen4moe" : "qwen4exp", D.d, D.vocab, D.layers, D.is_attention,
-            model.shared_separate(), D.gk, D.gv, D.conv_c, D.gz, D.hq, D.hkv, D.hd, D.idx_h, D.idx_d, D.inter);
-        full_lora->check_model(lspec);
+        if constexpr (!is_qwen35_moe) {
+            const LoraModelSpec lspec = make_qwen4_lora_spec(
+                weights, is_qwen4_moe ? "qwen4moe" : "qwen4exp", D.d, D.vocab, D.layers, D.is_attention,
+                model.shared_separate(), D.gk, D.gv, D.conv_c, D.gz, D.hq, D.hkv, D.hd, D.idx_h, D.idx_d, D.inter);
+            full_lora->check_model(lspec);
+        } else {
+            FAF_FAIL("faf-server: LoRA for qwen35moe is not yet wired in Phase 1");
+        }
     }
     // MTP drafts score a compact / Q4 copy of the draft vocabulary's LM head rows (or two-stage Act-PCA built
     // below once Qwen4ExpSession is ready for calibration if cached file is absent).
@@ -863,7 +869,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         // Account for lm_head_rabitq weights + lazy workspace (~380-590 MiB) not yet allocated before plan_memory().
         if (want_lm_rq) {
             const int64_t n_pad = ((model.dims().vocab + 255) / 256) * 256;
-            const int64_t sub_r = is_qwen4_moe ? 128 : 64;
+            const int64_t sub_r = (is_qwen4_moe || is_qwen35_moe) ? 128 : 64;
             const size_t est_head = (size_t)n_pad * (size_t)(model.dims().d / 4 + sub_r + 40);
             const size_t est_ws = kernels::rabitq_workspace_bytes(
                 kernels::kRabitqMaxBatchT, n_pad, model.dims().d, 6, kernels::kRabitqDefaultSurv0Cap,
@@ -909,7 +915,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     if (want_draft_2s || want_lm_rq) {
         constexpr int64_t kDraftPcaRank = 512;
         constexpr int64_t kLmPcaRank = 1024;
-        const ActPcaTemplate pca_tmpl = is_qwen4_moe ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
+        const ActPcaTemplate pca_tmpl = (is_qwen4_moe || is_qwen35_moe) ? ActPcaTemplate::Qwen4 : ActPcaTemplate::Qwen38;
         const std::vector<std::string> cal_docs = default_act_pca_calibration_docs(pca_tmpl);
         const auto t_2s0 = std::chrono::steady_clock::now();
         const ActPcaPaths pca_paths = resolve_act_pca_paths(weights, cfg.model_id, pca_tmpl);
@@ -960,7 +966,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         if (const char *e = std::getenv("FAF_RABITQ_P"); e && e[0]) rq_cfg.prefix_dim = std::stoll(e);
         if (const char *e = std::getenv("FAF_RABITQ_XBITS"); e && e[0]) rq_cfg.x_bits = std::stoi(e);
         if (const char *e = std::getenv("FAF_RABITQ_Z"); e && e[0]) rq_cfg.z = std::stof(e);
-        int64_t want_sub_r = is_qwen4_moe ? 128 : 64;
+        int64_t want_sub_r = (is_qwen4_moe || is_qwen35_moe) ? 128 : 64;
         if (const char *e = std::getenv("FAF_RABITQ_SUB_R"); e && e[0]) want_sub_r = std::stoll(e);
         if (want_sub_r > 0) {
             FAF_CHECK(want_sub_r <= 1024, "startup: FAF_RABITQ_SUB_R=", want_sub_r, " exceeds Act-PCA rank 1024");
@@ -1150,7 +1156,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
         int64_t gpu_total = 0;
         for (const auto &c : GpuMemoryTally::snapshot()) gpu_total += c.second;
         slog(LogLevel::Info, "startup: model %s: %s, %lld layers, layout %s, %.1f GiB of weights loaded in %.1f s (%s)",
-             cfg.model_id.c_str(), std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4moe" : "qwen4exp",
+             cfg.model_id.c_str(), std::is_same_v<ModelT, Qwen35MoeModel> ? "qwen35moe" : (std::is_same_v<ModelT, Qwen4MoeModel> ? "qwen4moe" : "qwen4exp"),
              (long long)model.dims().layers, layout.c_str(),
              (double)model.weights().data_bytes() / gib, model.weights().load_seconds(), weights.c_str());
         const std::string total_cap = total_capacity > 0 ? ", total-capacity " + fmt_n(total_capacity) : std::string();
@@ -1687,11 +1693,14 @@ int run(int argc, char **argv) {
     const std::string arch = FafFile(weights).meta("arch");
     if (arch == "mistral5")
         return run_mistral5(settings, weights, tokenizer);
+    if (arch == "qwen35moe")
+        return run_with_arch<Qwen35MoeModel, Qwen35MoeBackend, Qwen35MoeSession::kGroupedMinTokens>(
+            settings, weights, "", tokenizer);
     if (arch == "qwen4moe")
         return run_with_arch<Qwen4MoeModel, Qwen4MoeBackend, Qwen4MoeSession::kGroupedMinTokens>(
             settings, weights, ngram, tokenizer);
     FAF_CHECK(arch == "qwen4exp", "faf-server: '", weights, "' has unsupported arch '", arch,
-              "' (expected qwen4exp, qwen4moe, or mistral5)");
+              "' (expected qwen4exp, qwen4moe, qwen35moe, or mistral5)");
     return run_with_arch<Qwen4ExpModel, Qwen4ExpBackend, Qwen4ExpSession::kGroupedMinTokens>(
         settings, weights, ngram, tokenizer);
 }

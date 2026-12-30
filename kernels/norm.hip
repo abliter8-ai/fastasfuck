@@ -67,7 +67,7 @@ void launch_rmsnorm_zc(const char *op, const void *x, const float *w, void *out,
     }
 }
 
-template <typename T>
+template <typename T, bool IsSiLU>
 __global__ void __launch_bounds__(kThreads)
     rmsnorm_gated_kernel(const T *x, const T *z, const float *w, T *out, int64_t d, float eps, int64_t z_heads,
                          int64_t z_ts) {
@@ -78,7 +78,8 @@ __global__ void __launch_bounds__(kThreads)
     for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
         float n = round_act<T>(load(x, base + j) * inv);  // reference casts the normed value back first
         float zv = load(z, zbase + j);
-        store(out, base + j, (w[j] * n) * (1.0f / (1.0f + expf(-zv))));
+        const float gv = IsSiLU ? (zv / (1.0f + expf(-zv))) : (1.0f / (1.0f + expf(-zv)));
+        store(out, base + j, (w[j] * n) * gv);
     }
 }
 
@@ -98,6 +99,7 @@ __device__ inline float4 shfl_down4(float4 v, int s) {
 }
 __device__ inline float4 add4(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
 
+template <bool IsSiLU>
 __global__ void __launch_bounds__(kGatedRows * 32)
     rmsnorm_gated_d128_kernel(const uint16_t *x, const uint16_t *z, const float *w, uint16_t *out, int64_t rows,
                               float eps, int64_t z_heads, int64_t z_ts) {
@@ -127,7 +129,8 @@ __global__ void __launch_bounds__(kGatedRows * 32)
 #pragma unroll
     for (int i = 0; i < 4; ++i) {  // the same per-element expression as rmsnorm_gated_kernel
         const float n = round_act<uint16_t>(xv[i] * inv);
-        o[i] = f32_to_bf16_bits((ww[i] * n) * (1.0f / (1.0f + expf(-zv[i]))));
+        const float gv = IsSiLU ? (zv[i] / (1.0f + expf(-zv[i]))) : (1.0f / (1.0f + expf(-zv[i])));
+        o[i] = f32_to_bf16_bits((ww[i] * n) * gv);
     }
     *reinterpret_cast<uint2 *>(out + base) =
         make_uint2((uint32_t)o[0] | ((uint32_t)o[1] << 16), (uint32_t)o[2] | ((uint32_t)o[3] << 16));
@@ -177,34 +180,52 @@ void rmsnorm_gated(const void *x, const void *z, const float *w, void *out, int6
     FAF_CHECK(z_heads >= 0 && (z_heads == 0 || (rows % z_heads == 0 && z_token_stride >= z_heads * d)),
                 "rmsnorm_gated: z layout z_heads = ", z_heads, ", z_token_stride = ", z_token_stride, " for rows = ", rows,
                 ", d = ", d, " (expected z_heads 0, or dividing rows with a token stride >= z_heads * d)");
-    FAF_CHECK(gate == GateAct::Sigmoid, "rmsnorm_gated: unknown gate activation ", (int)gate);
+    FAF_CHECK(gate == GateAct::Sigmoid || gate == GateAct::SiLU, "rmsnorm_gated: unknown gate activation ", (int)gate);
+    const bool is_silu = (gate == GateAct::SiLU);
     if (gated_d128_fits(x, z, w, out, d, act, z_heads, z_token_stride)) {
         FAF_CHECK(device_warp_size(kGatedRows * 32) == 32, "rmsnorm_gated: the d128 kernel needs wave32, the device "
                     "runs wave", device_warp_size(kGatedRows * 32));
         dim3 grid((unsigned)((rows + kGatedRows - 1) / kGatedRows)), block(kGatedRows * 32);
-        rmsnorm_gated_d128_kernel<<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
-                                                              static_cast<const uint16_t *>(z), w,
-                                                              static_cast<uint16_t *>(out), rows, eps, z_heads,
-                                                              z_token_stride);
-        FAF_HIP_CHECK_LAUNCH("rmsnorm_gated d128 sigmoid rows=", rows);
+        if (is_silu)
+            rmsnorm_gated_d128_kernel<true><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
+                                                                        static_cast<const uint16_t *>(z), w,
+                                                                        static_cast<uint16_t *>(out), rows, eps, z_heads,
+                                                                        z_token_stride);
+        else
+            rmsnorm_gated_d128_kernel<false><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
+                                                                         static_cast<const uint16_t *>(z), w,
+                                                                         static_cast<uint16_t *>(out), rows, eps, z_heads,
+                                                                         z_token_stride);
+        FAF_HIP_CHECK_LAUNCH("rmsnorm_gated d128 ", is_silu ? "silu" : "sigmoid", " rows=", rows);
         return;
     }
     dim3 grid((unsigned)rows), block(kThreads);
     switch (act) {
         case Act::F32:
-            rmsnorm_gated_kernel<float><<<grid, block, 0, stream>>>(
-                static_cast<const float *>(x), static_cast<const float *>(z), w, static_cast<float *>(out), d, eps,
-                z_heads, z_token_stride);
+            if (is_silu)
+                rmsnorm_gated_kernel<float, true><<<grid, block, 0, stream>>>(
+                    static_cast<const float *>(x), static_cast<const float *>(z), w, static_cast<float *>(out), d, eps,
+                    z_heads, z_token_stride);
+            else
+                rmsnorm_gated_kernel<float, false><<<grid, block, 0, stream>>>(
+                    static_cast<const float *>(x), static_cast<const float *>(z), w, static_cast<float *>(out), d, eps,
+                    z_heads, z_token_stride);
             break;
         case Act::BF16:
-            rmsnorm_gated_kernel<uint16_t><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
-                                                                       static_cast<const uint16_t *>(z), w,
-                                                                       static_cast<uint16_t *>(out), d, eps,
-                                                                       z_heads, z_token_stride);
+            if (is_silu)
+                rmsnorm_gated_kernel<uint16_t, true><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
+                                                                                 static_cast<const uint16_t *>(z), w,
+                                                                                 static_cast<uint16_t *>(out), d, eps,
+                                                                                 z_heads, z_token_stride);
+            else
+                rmsnorm_gated_kernel<uint16_t, false><<<grid, block, 0, stream>>>(static_cast<const uint16_t *>(x),
+                                                                                  static_cast<const uint16_t *>(z), w,
+                                                                                  static_cast<uint16_t *>(out), d, eps,
+                                                                                  z_heads, z_token_stride);
             break;
-        default: FAF_FAIL("rmsnorm_gated: unsupported activation dtype ", (int)act);
+        default: FAF_CHECK(false, "rmsnorm_gated: unsupported activation dtype ", (int)act);
     }
-    FAF_HIP_CHECK_LAUNCH("rmsnorm_gated sigmoid ", act_name(act), " rows=", rows, " d=", d);
+    FAF_HIP_CHECK_LAUNCH("rmsnorm_gated ", is_silu ? "silu " : "sigmoid ", act_name(act), " rows=", rows, " d=", d);
 }
 
 namespace {

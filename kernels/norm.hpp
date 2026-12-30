@@ -36,7 +36,7 @@ void group_rmsnorm_zc(const void *x, const float *w, void *out, int64_t tokens, 
                       Act act, hipStream_t stream);
 
 // The GDN output gate's activation (sigmoid(z)).
-enum class GateAct { Sigmoid };
+enum class GateAct { Sigmoid, SiLU };
 
 // out = cast(w * cast(x * rsqrt(mean(x^2) + eps)) * gate(z)); z has x's dtype. GDN output norm: rows = tokens *
 // value heads, d = 128. z_heads = 0: z has x's shape (contiguous rows). z_heads > 0: z's rows come z_heads to a

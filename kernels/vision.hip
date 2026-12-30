@@ -1133,37 +1133,38 @@ __global__ void minicpm_kv_append_kernel(const T *__restrict__ qkv, T *__restric
     v_cache[(past_len + r) * d + c] = row[2 * d + c];
 }
 
+// 8-wave Split-KV streaming Whisper attention (hd <= 128), zero-spill LDS log-sum-exp merge.
 template <typename T>
 __global__ void minicpm_whisper_kv_attn_kernel(const T *__restrict__ qkv, const T *__restrict__ k_cache,
                                                const T *__restrict__ v_cache, T *__restrict__ out,
                                                int64_t total_kv, int64_t heads, int64_t hd, float scale) {
+    constexpr int kWaves = 8;
     const int64_t r = (int64_t)blockIdx.x;
     const int64_t h = (int64_t)blockIdx.y;
-    const int lane = (int)threadIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
     const int64_t d = heads * hd;
     const int64_t h_off = h * hd;
     const T *q_row = qkv + r * (3 * d) + h_off;
 
-    // hd == 64 -> 2 floats per lane in Wave32; support up to hd <= 128 (4 floats/lane)
+    __shared__ float s_m[kWaves];
+    __shared__ float s_l[kWaves];
+    __shared__ float s_o[kWaves][128];
+
     float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     int n_el = 0;
-    for (int64_t i = lane; i < hd; i += 32) {
-        qv[n_el++] = load_as_f32(q_row + i);
-    }
+    for (int64_t i = lane; i < hd; i += 32) qv[n_el++] = load_as_f32(q_row + i);
 
     float m = -1e30f;
     float l = 0.0f;
-    for (int64_t c = 0; c < total_kv; ++c) {
+    for (int64_t c = wave; c < total_kv; c += kWaves) {
         const T *k_row = k_cache + c * d + h_off;
         float dot = 0.0f;
         int e = 0;
-        for (int64_t i = lane; i < hd; i += 32) {
-            dot += qv[e++] * load_as_f32(k_row + i);
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            dot += __shfl_xor(dot, off, 32);
-        }
+        for (int64_t i = lane; i < hd; i += 32) dot += qv[e++] * load_as_f32(k_row + i);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
         const float s = dot * scale;
         const float m_new = (s > m) ? s : m;
         const float alpha = expf(m - m_new);
@@ -1178,11 +1179,36 @@ __global__ void minicpm_whisper_kv_attn_kernel(const T *__restrict__ qkv, const 
         m = m_new;
     }
 
-    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    T *o_row = out + r * d + h_off;
+    if (lane == 0) {
+        s_m[wave] = m;
+        s_l[wave] = l;
+    }
     int e = 0;
-    for (int64_t i = lane; i < hd; i += 32) {
-        store_f32(o_row + i, ov[e++] * inv_l);
+    for (int64_t i = lane; i < hd; i += 32) s_o[wave][i] = ov[e++];
+    __syncthreads();
+
+    if (wave == 0) {
+        float m_all = -1e30f;
+        for (int w = 0; w < kWaves; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > m_all) m_all = s_m[w];
+        }
+        float l_all = 0.0f;
+        float w_scale[kWaves];
+        for (int w = 0; w < kWaves; ++w) {
+            if (s_l[w] > 0.0f) {
+                w_scale[w] = expf(s_m[w] - m_all);
+                l_all += s_l[w] * w_scale[w];
+            } else {
+                w_scale[w] = 0.0f;
+            }
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        T *o_row = out + r * d + h_off;
+        for (int64_t i = lane; i < hd; i += 32) {
+            float acc = 0.0f;
+            for (int w = 0; w < kWaves; ++w) acc += s_o[w][i] * w_scale[w];
+            store_f32(o_row + i, acc * inv_l);
+        }
     }
 }
 
@@ -1237,13 +1263,13 @@ void minicpm_whisper_kv_attn(const void *qkv, void *k_cache, void *v_cache, void
     if (act == Act::F32) {
         minicpm_kv_append_kernel<float><<<grid_for(t_new * d), kThreads, 0, stream>>>(
             (const float *)qkv, (float *)k_cache, (float *)v_cache, t_new, past_len, d);
-        minicpm_whisper_kv_attn_kernel<float><<<grid, dim3(32), 0, stream>>>(
+        minicpm_whisper_kv_attn_kernel<float><<<grid, dim3(256), 0, stream>>>(
             (const float *)qkv, (const float *)k_cache, (const float *)v_cache, (float *)out,
             total_kv, heads, hd, scale);
     } else {
         minicpm_kv_append_kernel<uint16_t><<<grid_for(t_new * d), kThreads, 0, stream>>>(
             (const uint16_t *)qkv, (uint16_t *)k_cache, (uint16_t *)v_cache, t_new, past_len, d);
-        minicpm_whisper_kv_attn_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
+        minicpm_whisper_kv_attn_kernel<uint16_t><<<grid, dim3(256), 0, stream>>>(
             (const uint16_t *)qkv, (const uint16_t *)k_cache, (const uint16_t *)v_cache, (uint16_t *)out,
             total_kv, heads, hd, scale);
     }

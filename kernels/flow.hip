@@ -638,4 +638,20 @@ void flow_timestep_emb_f32(float t_val, float *out, hipStream_t stream) {
     FAF_HIP_CHECK_LAUNCH("flow_timestep_emb_f32", " t=", t_val);
 }
 
+
+__global__ void flow_transpose_tc_to_ct_kernel(const float *__restrict__ in_tc, float *__restrict__ out_ct,
+                                               int64_t T, int64_t C) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * C) return;
+    const int64_t t = idx / C;
+    const int64_t c = idx % C;
+    out_ct[c * T + t] = in_tc[idx];
+}
+
+void flow_transpose_tc_to_ct_f32(const float *in_tc, float *out_ct, int64_t T, int64_t C, hipStream_t stream) {
+    const int64_t n = T * C;
+    flow_transpose_tc_to_ct_kernel<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(in_tc, out_ct, T, C);
+    FAF_HIP_CHECK_LAUNCH("flow_transpose_tc_to_ct_f32", " T=", T);
+}
+
 }  // namespace faf::kernels

@@ -460,29 +460,23 @@ int64_t MiniCpmFlowModel::inference_chunk(const int32_t *tok_host, int64_t t_tok
                                           const float *spk_host, const float *rand_noise_host, int64_t noise_len,
                                           bool last_chunk, MiniCpmFlowState &st, hipStream_t stream) const {
     st.ensure(t_tok);
-    // Project spk [192] -> [80]
-    std::vector<float> spk(192);
-    double sq = 0.0;
-    for (int i = 0; i < 192; ++i) sq += (double)spk_host[i] * (double)spk_host[i];
-    const float inv = (sq > 0.0) ? (float)(1.0 / std::sqrt(sq)) : 0.0f;
-    for (int i = 0; i < 192; ++i) spk[i] = spk_host[i] * inv;
-    FAF_HIP_CHECK(hipMemcpyAsync(st.spk_raw.get(), spk.data(), 192 * sizeof(float), hipMemcpyHostToDevice, stream), "spk H2D");
-    FAF_HIP_CHECK(hipStreamSynchronize(stream), "spk sync");
-    kernels::flow_linear_bias_f32(st.spk_raw.get(), spk_affine_.w, spk_affine_.b, st.spk_proj.get(), 1, 80, 192, stream);
+    // Reuse st.spk_proj already computed by setup_cache / restored by MiniCpmFlowSnapshot
+    if (!st.dit_has_cache && spk_host) {
+        std::vector<float> spk(192);
+        double sq = 0.0;
+        for (int i = 0; i < 192; ++i) sq += (double)spk_host[i] * (double)spk_host[i];
+        const float inv = (sq > 0.0) ? (float)(1.0 / std::sqrt(sq)) : 0.0f;
+        for (int i = 0; i < 192; ++i) spk[i] = spk_host[i] * inv;
+        FAF_HIP_CHECK(hipMemcpyAsync(st.spk_raw.get(), spk.data(), 192 * sizeof(float), hipMemcpyHostToDevice, stream), "spk H2D");
+        FAF_HIP_CHECK(hipStreamSynchronize(stream), "spk sync");
+        kernels::flow_linear_bias_f32(st.spk_raw.get(), spk_affine_.w, spk_affine_.b, st.spk_proj.get(), 1, 80, 192, stream);
+    }
 
     const int64_t t_mel = run_encoder(tok_host, t_tok, last_chunk, st, stream);
     run_cfm(t_mel, /*cond_dev=*/nullptr, rand_noise_host, noise_len, st, stream);
 
-    // Transpose st.x_mel [t_mel, 80] -> st.mel_out_ct [80, t_mel] for HiFT
-    std::vector<float> h_tc((size_t)(t_mel * 80)), h_ct((size_t)(t_mel * 80));
-    FAF_HIP_CHECK(hipMemcpyAsync(h_tc.data(), st.x_mel.get(), h_tc.size() * sizeof(float), hipMemcpyDeviceToHost, stream), "mel D2H");
-    FAF_HIP_CHECK(hipStreamSynchronize(stream), "mel sync");
-    for (int64_t t = 0; t < t_mel; ++t) {
-        for (int64_t c = 0; c < 80; ++c) {
-            h_ct[(size_t)(c * t_mel + t)] = h_tc[(size_t)(t * 80 + c)];
-        }
-    }
-    FAF_HIP_CHECK(hipMemcpyAsync(st.mel_out_ct.get(), h_ct.data(), h_ct.size() * sizeof(float), hipMemcpyHostToDevice, stream), "melct H2D");
+    // Zero-sync GPU transpose [t_mel, 80] -> [80, t_mel] directly for HiFT
+    kernels::flow_transpose_tc_to_ct_f32(st.x_mel.get(), st.mel_out_ct.get(), t_mel, 80, stream);
     return t_mel;
 }
 

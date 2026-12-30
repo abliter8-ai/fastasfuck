@@ -42,6 +42,7 @@ struct MiniCpmFlowState {
     DeviceBuffer<float> x_mel, cond_mel, dit_cfg, dit_x, dit_tmp, dit_tmp2, dit_q, dit_k_buf, dit_v_buf, dit_mlp;
     DeviceBuffer<float> dit_t_freq, dit_t_h, dit_t_emb, dit_t_silu, dit_ada, dit_dphi;
     DeviceBuffer<float> mel_out_ct;  // [80, T_out] (channel-first output matching HiFT!)
+    DeviceBuffer<uint16_t> bf16_a, bf16_b;  // WMMA scratch for DiT dense + conv1d
     int64_t max_t_tok = 0;
 
     void ensure(int64_t t_tok);
@@ -69,7 +70,7 @@ public:
                             bool last_chunk, MiniCpmFlowState &st, hipStream_t stream) const;
 
 private:
-    struct LinW { const float *w = nullptr, *b = nullptr; };
+    struct LinW { const float *w = nullptr, *b = nullptr; const uint16_t *w_bf16 = nullptr, *b_bf16 = nullptr; };
     struct LnW { const float *g = nullptr, *b = nullptr; };
     struct ConformerLayerW {
         LnW norm_mha, norm_ff;
@@ -87,6 +88,12 @@ private:
     };
 
     const float *upload_f32(const class SafetensorsFile &sf, const std::string &name);
+    const uint16_t *upload_bf16(const class SafetensorsFile &sf, const std::string &name);
+    void linear_wmma(const float *x, const LinW &lw, float *y, int64_t M, int64_t N, int64_t K,
+                     MiniCpmFlowState &st, hipStream_t stream) const;
+    void conv1d_wmma(const float *x, const float *cache_in, float *cache_out, const LinW &cw, float *y,
+                     int64_t B, int64_t T, int64_t c_in, int64_t c_out, int64_t k,
+                     int64_t pad_left, int64_t cache_out_len, MiniCpmFlowState &st, hipStream_t stream) const;
     LinW load_lin(const class SafetensorsFile &sf, const std::string &prefix, bool has_bias = true);
     LnW load_ln(const class SafetensorsFile &sf, const std::string &prefix);
     ConformerLayerW load_conformer(const class SafetensorsFile &sf, const std::string &prefix);
@@ -100,6 +107,7 @@ private:
     void compute_espnet_pos_emb(int64_t size, float *dev_out, hipStream_t stream) const;
 
     std::vector<DeviceBuffer<float>> storage_;
+    std::vector<DeviceBuffer<uint16_t>> storage_bf16_;
     const float *input_emb_ = nullptr;
     LinW spk_affine_, enc_proj_;
 

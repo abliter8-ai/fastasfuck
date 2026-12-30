@@ -3,7 +3,9 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "formats/safetensors.hpp"
+#include "common/bf16.hpp"
 #include "kernels/flow.hpp"
+#include "kernels/vision.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -69,6 +71,8 @@ void MiniCpmFlowState::ensure(int64_t t_tok) {
     dit_mlp = DeviceBuffer<float>((size_t)(2 * t_up * 2048), "flow.dmlp");
     dit_dphi = DeviceBuffer<float>((size_t)(2 * t_up * 80), "flow.ddphi");
     mel_out_ct = DeviceBuffer<float>((size_t)(t_up * 80), "flow.melct");
+    bf16_a = DeviceBuffer<uint16_t>((size_t)(2 * t_up * 2048), "flow.bf16a");
+    bf16_b = DeviceBuffer<uint16_t>((size_t)(2 * t_up * 2048), "flow.bf16b");
     max_t_tok = t_tok;
 }
 
@@ -82,8 +86,54 @@ const float *MiniCpmFlowModel::upload_f32(const SafetensorsFile &sf, const std::
     return ptr;
 }
 
+const uint16_t *MiniCpmFlowModel::upload_bf16(const SafetensorsFile &sf, const std::string &name) {
+    const TensorInfo &ti = sf.get(name);
+    FAF_CHECK(ti.dtype == Dtype::F32, "MiniCpmFlowModel: expected F32 for '", name, "'");
+    const auto *src = static_cast<const float *>(sf.data(ti));
+    const int64_t n = ti.numel();
+    std::vector<uint16_t> tmp((size_t)n);
+    for (int64_t i = 0; i < n; ++i) tmp[(size_t)i] = f32_to_bf16_bits(src[i]);
+    DeviceBuffer<uint16_t> buf((size_t)n, "flow.w_bf16");
+    FAF_HIP_CHECK(hipMemcpy(buf.get(), tmp.data(), (size_t)n * 2, hipMemcpyHostToDevice), "flow bf16 H2D");
+    const uint16_t *ptr = buf.get();
+    storage_bf16_.push_back(std::move(buf));
+    return ptr;
+}
+
 MiniCpmFlowModel::LinW MiniCpmFlowModel::load_lin(const SafetensorsFile &sf, const std::string &prefix, bool has_bias) {
-    return {upload_f32(sf, prefix + ".weight"), has_bias ? upload_f32(sf, prefix + ".bias") : nullptr};
+    return {
+        upload_f32(sf, prefix + ".weight"),
+        has_bias ? upload_f32(sf, prefix + ".bias") : nullptr,
+        upload_bf16(sf, prefix + ".weight"),
+        has_bias ? upload_bf16(sf, prefix + ".bias") : nullptr,
+    };
+}
+
+void MiniCpmFlowModel::linear_wmma(const float *x, const LinW &lw, float *y, int64_t M, int64_t N, int64_t K,
+                                   MiniCpmFlowState &st, hipStream_t stream) const {
+    if (lw.b_bf16 && (K % 16) == 0 && M >= 16) {
+        kernels::flow_f32_to_bf16(x, st.bf16_a.get(), M * K, stream);
+        kernels::vision_linear_bias(st.bf16_a.get(), lw.w_bf16, lw.b_bf16, st.bf16_b.get(), M, N, K,
+                                    kernels::Act::BF16, stream);
+        kernels::flow_bf16_to_f32(st.bf16_b.get(), y, M * N, stream);
+    } else {
+        kernels::flow_linear_bias_f32(x, lw.w, lw.b, y, M, N, K, stream);
+    }
+}
+
+void MiniCpmFlowModel::conv1d_wmma(const float *x, const float *cache_in, float *cache_out, const LinW &cw, float *y,
+                                   int64_t B, int64_t T, int64_t c_in, int64_t c_out, int64_t k,
+                                   int64_t pad_left, int64_t cache_out_len, MiniCpmFlowState &st, hipStream_t stream) const {
+    const int64_t t_out = T + pad_left - k + 1;
+    const int64_t K = c_in * k;
+    if (cw.b_bf16 && (K % 16) == 0 && (B * t_out) >= 16) {
+        kernels::flow_conv1d_im2col_bf16(x, cache_in, cache_out, st.bf16_a.get(), B, T, c_in, k, pad_left, cache_out_len, stream);
+        kernels::vision_linear_bias(st.bf16_a.get(), cw.w_bf16, cw.b_bf16, st.bf16_b.get(), B * t_out, c_out, K,
+                                    kernels::Act::BF16, stream);
+        kernels::flow_bf16_to_f32(st.bf16_b.get(), y, B * t_out * c_out, stream);
+    } else {
+        kernels::flow_causal_conv1d_btc_f32(x, cache_in, cache_out, cw.w, cw.b, y, B, T, c_in, c_out, k, pad_left, cache_out_len, stream);
+    }
 }
 
 MiniCpmFlowModel::LnW MiniCpmFlowModel::load_ln(const SafetensorsFile &sf, const std::string &prefix) {
@@ -304,7 +354,7 @@ void MiniCpmFlowModel::run_dit_step(int64_t step_idx, float t_val, int64_t t_mel
     kernels::flow_act_f32(st.dit_t_silu.get(), 2 * 512, /*SiLU*/ 0, stream);
 
     // 2. in_proj: [2 * t_mel, 320] -> [2 * t_mel, 512]
-    kernels::flow_linear_bias_f32(st.dit_cfg.get(), dit_in_proj_.w, dit_in_proj_.b, st.dit_x.get(), 2 * t_mel, 512, 320, stream);
+    linear_wmma(st.dit_cfg.get(), dit_in_proj_, st.dit_x.get(), 2 * t_mel, 512, 320, st, stream);
 
     // 3. 16 DiT blocks
     // Helper: adaLN output is [2, 9*512], chunk(9, dim=-1) means for batch b, chunk k is at offset b*4608 + k*512!
@@ -338,38 +388,36 @@ void MiniCpmFlowModel::run_dit_step(int64_t step_idx, float t_val, int64_t t_mel
         // (a) Attention
         kernels::flow_layernorm_mod_f32(st.dit_x.get(), nullptr, nullptr, s_msa, sc_msa, st.dit_tmp.get(),
                                         1, 2 * t_mel, 512, 1e-6f, stream);
-        kernels::flow_linear_bias_f32(st.dit_tmp.get(), blk.to_q.w, blk.to_q.b, st.dit_q.get(), 2 * t_mel, 512, 512, stream);
-        kernels::flow_linear_bias_f32(st.dit_tmp.get(), blk.to_k.w, blk.to_k.b, st.dit_k_buf.get(), 2 * t_mel, 512, 512, stream);
-        kernels::flow_linear_bias_f32(st.dit_tmp.get(), blk.to_v.w, blk.to_v.b, st.dit_v_buf.get(), 2 * t_mel, 512, 512, stream);
+        linear_wmma(st.dit_tmp.get(), blk.to_q, st.dit_q.get(), 2 * t_mel, 512, 512, st, stream);
+        linear_wmma(st.dit_tmp.get(), blk.to_k, st.dit_k_buf.get(), 2 * t_mel, 512, 512, st, stream);
+        linear_wmma(st.dit_tmp.get(), blk.to_v, st.dit_v_buf.get(), 2 * t_mel, 512, 512, st, stream);
         kernels::flow_dit_attn_f32(st.dit_q.get(), st.dit_k_buf.get(), st.dit_v_buf.get(),
                                    blk.q_norm.g, blk.q_norm.b, blk.k_norm.g, blk.k_norm.b,
                                    st.dit_k[slot].get(), st.dit_v[slot].get(), st.dit_tmp2.get(),
                                    2, t_mel, st.dit_past, 8, 64, stream);
-        kernels::flow_linear_bias_f32(st.dit_tmp2.get(), blk.proj.w, blk.proj.b, st.dit_tmp.get(), 2 * t_mel, 512, 512, stream);
+        linear_wmma(st.dit_tmp2.get(), blk.proj, st.dit_tmp.get(), 2 * t_mel, 512, 512, st, stream);
         kernels::flow_gated_add_f32(st.dit_x.get(), st.dit_tmp.get(), g_msa, 1, 2 * t_mel, 512, stream);
 
         // (b) CausalConvBlock (conv1 k=3 -> LN(1e-5) -> Mish -> conv2 k=3)
         kernels::flow_layernorm_mod_f32(st.dit_x.get(), nullptr, nullptr, s_cnv, sc_cnv, st.dit_tmp.get(),
                                         1, 2 * t_mel, 512, 1e-6f, stream);
         const float *cc1_in = st.dit_has_cache ? st.dit_cnn1[slot].get() : nullptr;
-        kernels::flow_causal_conv1d_btc_f32(st.dit_tmp.get(), cc1_in, st.dit_q.get(), blk.conv1.w, blk.conv1.b,
-                                            st.dit_tmp2.get(), 2, t_mel, 512, 512, 3, 2, 2, stream);
+        conv1d_wmma(st.dit_tmp.get(), cc1_in, st.dit_q.get(), blk.conv1, st.dit_tmp2.get(), 2, t_mel, 512, 512, 3, 2, 2, st, stream);
         FAF_HIP_CHECK(hipMemcpyAsync(st.dit_cnn1[slot].get(), st.dit_q.get(), 2 * 2 * 512 * sizeof(float), hipMemcpyDeviceToDevice, stream), "dc1");
         kernels::flow_layernorm_mod_f32(st.dit_tmp2.get(), blk.conv_ln.g, blk.conv_ln.b, nullptr, nullptr, st.dit_tmp.get(),
                                         1, 2 * t_mel, 512, 1e-5f, stream);
         kernels::flow_act_f32(st.dit_tmp.get(), 2 * t_mel * 512, /*Mish*/ 2, stream);
         const float *cc2_in = st.dit_has_cache ? st.dit_cnn2[slot].get() : nullptr;
-        kernels::flow_causal_conv1d_btc_f32(st.dit_tmp.get(), cc2_in, st.dit_q.get(), blk.conv2.w, blk.conv2.b,
-                                            st.dit_tmp2.get(), 2, t_mel, 512, 512, 3, 2, 2, stream);
+        conv1d_wmma(st.dit_tmp.get(), cc2_in, st.dit_q.get(), blk.conv2, st.dit_tmp2.get(), 2, t_mel, 512, 512, 3, 2, 2, st, stream);
         FAF_HIP_CHECK(hipMemcpyAsync(st.dit_cnn2[slot].get(), st.dit_q.get(), 2 * 2 * 512 * sizeof(float), hipMemcpyDeviceToDevice, stream), "dc2");
         kernels::flow_gated_add_f32(st.dit_x.get(), st.dit_tmp2.get(), g_cnv, 1, 2 * t_mel, 512, stream);
 
         // (c) MLP (fc1 -> GELU(Tanh) -> fc2)
         kernels::flow_layernorm_mod_f32(st.dit_x.get(), nullptr, nullptr, s_mlp, sc_mlp, st.dit_tmp.get(),
                                         1, 2 * t_mel, 512, 1e-6f, stream);
-        kernels::flow_linear_bias_f32(st.dit_tmp.get(), blk.fc1.w, blk.fc1.b, st.dit_mlp.get(), 2 * t_mel, 2048, 512, stream);
+        linear_wmma(st.dit_tmp.get(), blk.fc1, st.dit_mlp.get(), 2 * t_mel, 2048, 512, st, stream);
         kernels::flow_act_f32(st.dit_mlp.get(), 2 * t_mel * 2048, /*GELU Tanh*/ 1, stream);
-        kernels::flow_linear_bias_f32(st.dit_mlp.get(), blk.fc2.w, blk.fc2.b, st.dit_tmp.get(), 2 * t_mel, 512, 2048, stream);
+        linear_wmma(st.dit_mlp.get(), blk.fc2, st.dit_tmp.get(), 2 * t_mel, 512, 2048, st, stream);
         kernels::flow_gated_add_f32(st.dit_x.get(), st.dit_tmp.get(), g_mlp, 1, 2 * t_mel, 512, stream);
     }
 
@@ -377,7 +425,7 @@ void MiniCpmFlowModel::run_dit_step(int64_t step_idx, float t_val, int64_t t_mel
     kernels::flow_linear_bias_f32(st.dit_t_silu.get(), dit_final_ada_.w, dit_final_ada_.b, st.dit_ada.get(), 1, 1024, 512, stream);
     kernels::flow_layernorm_mod_f32(st.dit_x.get(), nullptr, nullptr, st.dit_ada.get(), st.dit_ada.get() + 512,
                                     st.dit_tmp.get(), 1, 2 * t_mel, 512, 1e-6f, stream);
-    kernels::flow_linear_bias_f32(st.dit_tmp.get(), dit_final_lin_.w, dit_final_lin_.b, st.dit_dphi.get(), 2 * t_mel, 80, 512, stream);
+    linear_wmma(st.dit_tmp.get(), dit_final_lin_, st.dit_dphi.get(), 2 * t_mel, 80, 512, st, stream);
 }
 
 void MiniCpmFlowModel::run_cfm(int64_t t_mel, const float *cond_dev, const float *rand_noise_host, int64_t noise_len,

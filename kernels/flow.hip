@@ -504,4 +504,74 @@ void flow_scale_f32(float *x, int64_t n, float s, hipStream_t stream) {
     FAF_HIP_CHECK_LAUNCH("flow_scale_f32", " n=", n);
 }
 
+
+
+__device__ inline uint16_t dev_f32_to_bf16(float v) {
+    uint32_t u = __float_as_uint(v);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+__device__ inline float dev_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t)b << 16);
+}
+
+__global__ void flow_f32_to_bf16_kernel(const float *__restrict__ in, uint16_t *__restrict__ out, int64_t n) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = dev_f32_to_bf16(in[idx]);
+}
+
+__global__ void flow_bf16_to_f32_kernel(const uint16_t *__restrict__ in, float *__restrict__ out, int64_t n) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = dev_bf16_to_f32(in[idx]);
+}
+
+__global__ void flow_conv1d_im2col_bf16_kernel(const float *__restrict__ x, const float *__restrict__ cache_in,
+                                               uint16_t *__restrict__ col_out, int64_t B, int64_t T,
+                                               int64_t t_out, int64_t c_in, int64_t k, int64_t pad_left) {
+    const int64_t k_dim = c_in * k;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * t_out * k_dim) return;
+    const int64_t col = idx % k_dim;
+    const int64_t bt = idx / k_dim;
+    const int64_t b = bt / t_out;
+    const int64_t to = bt - b * t_out;
+    const int64_t ci = col / k;
+    const int64_t ki = col - ci * k;
+    const int64_t pos = to + ki;
+    float v = 0.0f;
+    if (pos < pad_left) {
+        if (cache_in) v = cache_in[(b * pad_left + pos) * c_in + ci];
+    } else {
+        const int64_t xi = pos - pad_left;
+        if (xi < T) v = x[(b * T + xi) * c_in + ci];
+    }
+    col_out[idx] = dev_f32_to_bf16(v);
+}
+
+void flow_f32_to_bf16(const float *in, uint16_t *out, int64_t n, hipStream_t stream) {
+    flow_f32_to_bf16_kernel<<<grid_for(n), kThreads, 0, stream>>>(in, out, n);
+    FAF_HIP_CHECK_LAUNCH("flow_f32_to_bf16", " n=", n);
+}
+
+void flow_bf16_to_f32(const uint16_t *in, float *out, int64_t n, hipStream_t stream) {
+    flow_bf16_to_f32_kernel<<<grid_for(n), kThreads, 0, stream>>>(in, out, n);
+    FAF_HIP_CHECK_LAUNCH("flow_bf16_to_f32", " n=", n);
+}
+
+void flow_conv1d_im2col_bf16(const float *x, const float *cache_in, float *cache_out, uint16_t *col_out,
+                             int64_t B, int64_t T, int64_t c_in, int64_t k,
+                             int64_t pad_left, int64_t cache_out_len, hipStream_t stream) {
+    const int64_t t_out = T + pad_left - k + 1;
+    const int64_t total = B * t_out * c_in * k;
+    flow_conv1d_im2col_bf16_kernel<<<grid_for(total), kThreads, 0, stream>>>(
+        x, cache_in, col_out, B, T, t_out, c_in, k, pad_left);
+    if (cache_out && cache_out_len > 0) {
+        const int64_t ctot = B * cache_out_len * c_in;
+        flow_save_conv_cache_kernel<<<grid_for(ctot), kThreads, 0, stream>>>(
+            x, cache_in, cache_out, B, T, pad_left, cache_out_len, c_in);
+    }
+    FAF_HIP_CHECK_LAUNCH("flow_conv1d_im2col_bf16", " t_out=", t_out);
+}
+
 }  // namespace faf::kernels

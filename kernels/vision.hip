@@ -941,4 +941,163 @@ void pixtral_patch_merger_unfold(const void *in, void *out, int64_t grid_h, int6
     FAF_HIP_CHECK_LAUNCH(fn, " mh=", mh, " mw=", mw);
 }
 
+
+// ------------------------------------------------------------------ MiniCPM-o 5.5 vision helpers
+
+__global__ void minicpm_patch_unfold_pad_kernel(const uint16_t *__restrict__ pv, uint16_t *__restrict__ out,
+                                                int64_t n_patches, int64_t P, int64_t pad_k) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = n_patches * pad_k;
+    if (idx >= total) return;
+    const int64_t p = idx / pad_k;
+    const int64_t k = idx - p * pad_k;
+    const int64_t pp = P * P;
+    if (k >= 3 * pp) {
+        out[idx] = 0;
+        return;
+    }
+    const int64_t c = k / pp;
+    const int64_t rem = k - c * pp;
+    const int64_t r = rem / P;
+    const int64_t col = rem - r * P;
+    const int64_t w_in = n_patches * P;
+    out[idx] = pv[(c * P + r) * w_in + p * P + col];
+}
+
+template <typename T>
+__global__ void minicpm_window_2x2_regroup_kernel(const T *__restrict__ in, T *__restrict__ out,
+                                                  int64_t grid_w, int64_t mw, int64_t total_out, int64_t d) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_out) return;
+    const int64_t row = idx / d;
+    const int64_t col = idx - row * d;
+    const int64_t win = row >> 2;
+    const int64_t slot = row & 3;
+    const int64_t bh = win / mw;
+    const int64_t bw = win - bh * mw;
+    const int64_t dh = slot >> 1;
+    const int64_t dw = slot & 1;
+    const int64_t src_row = (bh * 2 + dh) * grid_w + (bw * 2 + dw);
+    out[idx] = in[src_row * d + col];
+}
+
+template <typename T>
+__global__ void minicpm_mean4_kernel(const T *__restrict__ in, T *__restrict__ out, int64_t num_win, int64_t d) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = num_win * d;
+    if (idx >= total) return;
+    const int64_t w = idx / d;
+    const int64_t c = idx - w * d;
+    const int64_t base = (w * 4) * d + c;
+    const float s = load_as_f32(in + base) + load_as_f32(in + base + d) + load_as_f32(in + base + 2 * d) +
+                    load_as_f32(in + base + 3 * d);
+    store_f32(out + idx, 0.25f * s);
+}
+
+template <typename T>
+__global__ void minicpm_window4_attn_kernel(const T *__restrict__ qkv, T *__restrict__ out,
+                                            int64_t heads, int64_t hd, float scale) {
+    const int64_t win = (int64_t)blockIdx.x;
+    const int64_t h = (int64_t)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    const int64_t d = heads * hd;
+    const int64_t row_stride = 3 * d;
+    const int64_t base_win = win * 4;
+    const int64_t h_off = h * hd;
+
+    for (int r = 0; r < 4; ++r) {
+        const T *q_row = qkv + (base_win + r) * row_stride + h_off;
+        float s[4];
+        float m = -1e30f;
+        for (int c = 0; c < 4; ++c) {
+            const T *k_row = qkv + (base_win + c) * row_stride + d + h_off;
+            float dot = 0.0f;
+            for (int64_t i = lane; i < hd; i += 32) {
+                dot += load_as_f32(q_row + i) * load_as_f32(k_row + i);
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor(dot, off, 32);
+            }
+            s[c] = dot * scale;
+            if (s[c] > m) m = s[c];
+        }
+        float e0 = expf(s[0] - m), e1 = expf(s[1] - m), e2 = expf(s[2] - m), e3 = expf(s[3] - m);
+        float inv = 1.0f / (e0 + e1 + e2 + e3);
+        e0 *= inv; e1 *= inv; e2 *= inv; e3 *= inv;
+
+        const T *v0 = qkv + (base_win + 0) * row_stride + 2 * d + h_off;
+        const T *v1 = qkv + (base_win + 1) * row_stride + 2 * d + h_off;
+        const T *v2 = qkv + (base_win + 2) * row_stride + 2 * d + h_off;
+        const T *v3 = qkv + (base_win + 3) * row_stride + 2 * d + h_off;
+        T *o_row = out + (base_win + r) * d + h_off;
+        for (int64_t i = lane; i < hd; i += 32) {
+            const float val = e0 * load_as_f32(v0 + i) + e1 * load_as_f32(v1 + i) +
+                              e2 * load_as_f32(v2 + i) + e3 * load_as_f32(v3 + i);
+            store_f32(o_row + i, val);
+        }
+    }
+}
+
+void minicpm_patch_unfold_pad(const uint16_t *pixel_values, uint16_t *out, int64_t n_patches,
+                              int64_t patch_size, int64_t pad_k, hipStream_t stream) {
+    const char *fn = "minicpm_patch_unfold_pad";
+    FAF_CHECK(n_patches >= 1 && patch_size >= 1 && pad_k >= 3 * patch_size * patch_size, fn, ": bad dims");
+    const int64_t total = n_patches * pad_k;
+    minicpm_patch_unfold_pad_kernel<<<grid_for(total), kThreads, 0, stream>>>(
+        pixel_values, out, n_patches, patch_size, pad_k);
+    FAF_HIP_CHECK_LAUNCH(fn, " n_patches=", n_patches);
+}
+
+void minicpm_window_2x2_regroup(const void *in, void *out, int64_t grid_h, int64_t grid_w, int64_t d,
+                                Act act, hipStream_t stream) {
+    const char *fn = "minicpm_window_2x2_regroup";
+    FAF_CHECK(grid_h >= 2 && grid_w >= 2 && (grid_h % 2) == 0 && (grid_w % 2) == 0 && d >= 1, fn, ": bad grid");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(in, es, fn, "in");
+    check_aligned(out, es, fn, "out");
+    const int64_t mw = grid_w / 2;
+    const int64_t total = grid_h * grid_w * d;
+    if (act == Act::F32)
+        minicpm_window_2x2_regroup_kernel<float><<<grid_for(total), kThreads, 0, stream>>>(
+            (const float *)in, (float *)out, grid_w, mw, total, d);
+    else
+        minicpm_window_2x2_regroup_kernel<uint16_t><<<grid_for(total), kThreads, 0, stream>>>(
+            (const uint16_t *)in, (uint16_t *)out, grid_w, mw, total, d);
+    FAF_HIP_CHECK_LAUNCH(fn, " grid=", grid_h, "x", grid_w);
+}
+
+void minicpm_mean4(const void *in, void *out, int64_t num_win, int64_t d, Act act, hipStream_t stream) {
+    const char *fn = "minicpm_mean4";
+    FAF_CHECK(num_win >= 1 && d >= 1, fn, ": bad dims");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(in, es, fn, "in");
+    check_aligned(out, es, fn, "out");
+    const int64_t total = num_win * d;
+    if (act == Act::F32)
+        minicpm_mean4_kernel<float><<<grid_for(total), kThreads, 0, stream>>>(
+            (const float *)in, (float *)out, num_win, d);
+    else
+        minicpm_mean4_kernel<uint16_t><<<grid_for(total), kThreads, 0, stream>>>(
+            (const uint16_t *)in, (uint16_t *)out, num_win, d);
+    FAF_HIP_CHECK_LAUNCH(fn, " num_win=", num_win);
+}
+
+void minicpm_window4_attn(const void *qkv, void *out, int64_t num_win, int64_t heads, int64_t hd,
+                          Act act, hipStream_t stream) {
+    const char *fn = "minicpm_window4_attn";
+    FAF_CHECK(num_win >= 1 && heads >= 1 && hd >= 1, fn, ": bad dims");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(qkv, es, fn, "qkv");
+    check_aligned(out, es, fn, "out");
+    const float scale = (float)(1.0 / std::sqrt((double)hd));
+    const dim3 grid((unsigned)num_win, (unsigned)heads);
+    if (act == Act::F32)
+        minicpm_window4_attn_kernel<float><<<grid, dim3(32), 0, stream>>>(
+            (const float *)qkv, (float *)out, heads, hd, scale);
+    else
+        minicpm_window4_attn_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
+            (const uint16_t *)qkv, (uint16_t *)out, heads, hd, scale);
+    FAF_HIP_CHECK_LAUNCH(fn, " num_win=", num_win, " heads=", heads);
+}
+
 }  // namespace faf::kernels

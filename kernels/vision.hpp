@@ -89,4 +89,25 @@ void pixtral_vision_attn(const void *q, const void *k, const void *v, void *out,
 void pixtral_patch_merger_unfold(const void *in, void *out, int64_t grid_h, int64_t grid_w, int64_t d, int64_t merge,
                                  Act act, hipStream_t stream);
 
+
+// MiniCPM-o 5.5 SigLIP vision tower helpers (zero-spill, BF16/F32):
+// Unfold [3, P, n_patches * P] BF16 pixel_values into [n_patches, pad_k] BF16 rows with zero padding
+// from 3*P*P..pad_k so vision_linear_bias can run on BF16 WMMA (pad_k % 16 == 0).
+void minicpm_patch_unfold_pad(const uint16_t *pixel_values, uint16_t *out, int64_t n_patches,
+                              int64_t patch_size, int64_t pad_k, hipStream_t stream);
+
+// 2x2 spatial window regroup: [grid_h * grid_w, d] -> [(grid_h/2)*(grid_w/2)*4, d] in
+// (bh, bw, dh, dw, c) order. Viewed as [(grid_h/2)*(grid_w/2), 4*d], this is the exact input
+// for vit_merger and resampler MLPs.
+void minicpm_window_2x2_regroup(const void *in, void *out, int64_t grid_h, int64_t grid_w, int64_t d,
+                                Act act, hipStream_t stream);
+
+// 4-token window mean: out[w, c] = 0.25 * sum_{s=0..3} in[w*4 + s, c] (FP32 accumulate, single round).
+void minicpm_mean4(const void *in, void *out, int64_t num_win, int64_t d, Act act, hipStream_t stream);
+
+// 4-token-per-window multi-head self-attention for vit_merger:
+// qkv [num_win*4, 3*heads*hd] -> out [num_win*4, heads*hd]. 1 Wave32 per (window, head), zero LDS.
+void minicpm_window4_attn(const void *qkv, void *out, int64_t num_win, int64_t heads, int64_t hd,
+                          Act act, hipStream_t stream);
+
 }  // namespace faf::kernels

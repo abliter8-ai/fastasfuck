@@ -486,4 +486,89 @@ int64_t MiniCpmFlowModel::inference_chunk(const int32_t *tok_host, int64_t t_tok
     return t_mel;
 }
 
+
+void MiniCpmFlowSnapshot::save(uint64_t hash, const MiniCpmFlowState &st, hipStream_t stream) {
+    key_hash = hash;
+    enc1_past = st.enc1_past;
+    enc2_past = st.enc2_past;
+    dit_past = st.dit_past;
+    enc_has_cache = st.enc_has_cache;
+    dit_has_cache = st.dit_has_cache;
+
+    auto d2d = [&](DeviceBuffer<float> &dst, const float *src, size_t n) {
+        if (n == 0) return;
+        if (dst.size() < n) dst = DeviceBuffer<float>(n, "flow_snap");
+        FAF_HIP_CHECK(hipMemcpyAsync(dst.get(), src, n * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap save");
+    };
+    d2d(spk_proj, st.spk_proj.get(), 80);
+    d2d(enc_cnn1, st.enc_cnn1.get(), 2 * 512);
+    d2d(enc_cnn2, st.enc_cnn2.get(), 4 * 512);
+    for (int i = 0; i < 6; ++i) {
+        d2d(enc1_k[i], st.enc1_k[i].get(), (size_t)enc1_past * 512);
+        d2d(enc1_v[i], st.enc1_v[i].get(), (size_t)enc1_past * 512);
+    }
+    for (int i = 0; i < 4; ++i) {
+        d2d(enc2_k[i], st.enc2_k[i].get(), (size_t)enc2_past * 512);
+        d2d(enc2_v[i], st.enc2_v[i].get(), (size_t)enc2_past * 512);
+    }
+    const size_t n_dit = (size_t)(MiniCpmFlowState::kSteps * MiniCpmFlowState::kDiTDepth);
+    dit_cnn1.resize(n_dit);
+    dit_cnn2.resize(n_dit);
+    dit_k.resize(n_dit);
+    dit_v.resize(n_dit);
+    const size_t row_elems = (size_t)dit_past * 512;
+    const size_t stride_elems = (size_t)MiniCpmFlowState::kMaxKv * 512;
+    for (size_t i = 0; i < n_dit; ++i) {
+        d2d(dit_cnn1[i], st.dit_cnn1[i].get(), 2 * 2 * 512);
+        d2d(dit_cnn2[i], st.dit_cnn2[i].get(), 2 * 2 * 512);
+        if (row_elems > 0) {
+            if (dit_k[i].size() < 2 * row_elems) dit_k[i] = DeviceBuffer<float>(2 * row_elems, "flow_snap_dit");
+            if (dit_v[i].size() < 2 * row_elems) dit_v[i] = DeviceBuffer<float>(2 * row_elems, "flow_snap_dit");
+            FAF_HIP_CHECK(hipMemcpyAsync(dit_k[i].get(), st.dit_k[i].get(), row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap save dk0");
+            FAF_HIP_CHECK(hipMemcpyAsync(dit_k[i].get() + row_elems, st.dit_k[i].get() + stride_elems, row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap save dk1");
+            FAF_HIP_CHECK(hipMemcpyAsync(dit_v[i].get(), st.dit_v[i].get(), row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap save dv0");
+            FAF_HIP_CHECK(hipMemcpyAsync(dit_v[i].get() + row_elems, st.dit_v[i].get() + stride_elems, row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap save dv1");
+        }
+    }
+}
+
+void MiniCpmFlowSnapshot::restore(MiniCpmFlowState &st, hipStream_t stream) const {
+    st.reset();
+    st.ensure(64);
+    st.enc1_past = enc1_past;
+    st.enc2_past = enc2_past;
+    st.dit_past = dit_past;
+    st.enc_has_cache = enc_has_cache;
+    st.dit_has_cache = dit_has_cache;
+
+    auto d2d = [&](float *dst, const DeviceBuffer<float> &src, size_t n) {
+        if (n == 0) return;
+        FAF_HIP_CHECK(hipMemcpyAsync(dst, src.get(), n * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap restore");
+    };
+    d2d(st.spk_proj.get(), spk_proj, 80);
+    d2d(st.enc_cnn1.get(), enc_cnn1, 2 * 512);
+    d2d(st.enc_cnn2.get(), enc_cnn2, 4 * 512);
+    for (int i = 0; i < 6; ++i) {
+        d2d(st.enc1_k[i].get(), enc1_k[i], (size_t)enc1_past * 512);
+        d2d(st.enc1_v[i].get(), enc1_v[i], (size_t)enc1_past * 512);
+    }
+    for (int i = 0; i < 4; ++i) {
+        d2d(st.enc2_k[i].get(), enc2_k[i], (size_t)enc2_past * 512);
+        d2d(st.enc2_v[i].get(), enc2_v[i], (size_t)enc2_past * 512);
+    }
+    const size_t n_dit = dit_cnn1.size();
+    const size_t row_elems = (size_t)dit_past * 512;
+    const size_t stride_elems = (size_t)MiniCpmFlowState::kMaxKv * 512;
+    for (size_t i = 0; i < n_dit; ++i) {
+        d2d(st.dit_cnn1[i].get(), dit_cnn1[i], 2 * 2 * 512);
+        d2d(st.dit_cnn2[i].get(), dit_cnn2[i], 2 * 2 * 512);
+        if (row_elems > 0) {
+            FAF_HIP_CHECK(hipMemcpyAsync(st.dit_k[i].get(), dit_k[i].get(), row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap res dk0");
+            FAF_HIP_CHECK(hipMemcpyAsync(st.dit_k[i].get() + stride_elems, dit_k[i].get() + row_elems, row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap res dk1");
+            FAF_HIP_CHECK(hipMemcpyAsync(st.dit_v[i].get(), dit_v[i].get(), row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap res dv0");
+            FAF_HIP_CHECK(hipMemcpyAsync(st.dit_v[i].get() + stride_elems, dit_v[i].get() + row_elems, row_elems * sizeof(float), hipMemcpyDeviceToDevice, stream), "snap res dv1");
+        }
+    }
+}
+
 }  // namespace faf

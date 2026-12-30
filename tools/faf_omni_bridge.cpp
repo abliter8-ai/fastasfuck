@@ -271,6 +271,41 @@ int main(int argc, char **argv) {
         res.set_content(std::move(out), "application/octet-stream");
     });
 
+
+    svr.Post("/v1/omni/tts_hidden", [&](const httplib::Request &req, httplib::Response &res) {
+        if (!tts) {
+            res.status = 503;
+            res.set_content("{\"error\":\"native tts model not loaded\"}", "application/json");
+            return;
+        }
+        const size_t row_bytes = (size_t)tts->dims().hidden * 2;
+        if (req.body.empty() || (req.body.size() % row_bytes) != 0) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad tts embeds body\"}", "application/json");
+            return;
+        }
+        const int64_t t_new = (int64_t)(req.body.size() / row_bytes);
+        const bool do_reset = (req.has_param("reset") && req.get_param_value("reset") == "1");
+        const bool last_only = (req.has_param("last_only") && req.get_param_value("last_only") == "1");
+        const int64_t out_rows = last_only ? 1 : t_new;
+
+        std::lock_guard<std::mutex> lk(mu);
+        auto s0 = std::chrono::steady_clock::now();
+        if (do_reset) tts_st.reset();
+        tts_st.ensure(tts->dims(), t_new, faf::kernels::Act::BF16);
+        FAF_HIP_CHECK(hipMemcpyAsync(tts_st.x.get(), req.body.data(), req.body.size(),
+                                     hipMemcpyHostToDevice, tower_stream), "tts_h H2D");
+        tts->forward_embeds(reinterpret_cast<const uint16_t *>(tts_st.x.get()), t_new, tts_st, tower_stream);
+        std::string out((size_t)out_rows * row_bytes, '\0');
+        const uint8_t *src = last_only ? (tts_st.x.get() + (size_t)(t_new - 1) * row_bytes) : tts_st.x.get();
+        FAF_HIP_CHECK(hipMemcpyAsync(out.data(), src, out.size(), hipMemcpyDeviceToHost, tower_stream), "tts_h D2H");
+        FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "tts_h sync");
+        auto s1 = std::chrono::steady_clock::now();
+        res.set_header("X-Tts-Pos", std::to_string(tts_st.past_len));
+        res.set_header("X-Faf-Ms", std::to_string(std::chrono::duration<double, std::milli>(s1 - s0).count()));
+        res.set_content(std::move(out), "application/octet-stream");
+    });
+
     svr.Post("/v1/omni/token2wav_setup", [&](const httplib::Request &req, httplib::Response &res) {
         if (!t2w_native) {
             res.status = 503;

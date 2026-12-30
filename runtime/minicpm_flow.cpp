@@ -199,25 +199,7 @@ MiniCpmFlowModel::MiniCpmFlowModel(const std::string &path) {
 }
 
 void MiniCpmFlowModel::compute_espnet_pos_emb(int64_t size, float *dev_out, hipStream_t stream) const {
-    const int64_t L = 2 * size - 1;
-    std::vector<float> pe((size_t)(L * 512));
-    std::vector<float> div_term(256);
-    for (int j = 0; j < 256; ++j) {
-        div_term[j] = std::exp((float)(2 * j) * -(std::log(10000.0f) / 512.0f));
-    }
-    // pe[0..size-1]: positive positions flipped (size-1 down to 0)
-    // pe[size..2*size-2]: negative positions (-1 down to -(size-1))
-    for (int64_t idx = 0; idx < L; ++idx) {
-        const float pos = (idx < size) ? (float)(size - 1 - idx) : (float)(-(idx - size + 1));
-        float *row = pe.data() + idx * 512;
-        for (int j = 0; j < 256; ++j) {
-            const float ang = pos * div_term[j];
-            row[2 * j] = std::sin(ang);
-            row[2 * j + 1] = std::cos(ang);
-        }
-    }
-    FAF_HIP_CHECK(hipMemcpyAsync(dev_out, pe.data(), pe.size() * sizeof(float), hipMemcpyHostToDevice, stream), "pos_emb H2D");
-    FAF_HIP_CHECK(hipStreamSynchronize(stream), "pos_emb sync");
+    kernels::flow_espnet_pos_emb_f32(size, dev_out, stream);
 }
 
 int64_t MiniCpmFlowModel::run_encoder(const int32_t *tok_host, int64_t t_tok, bool last_chunk,
@@ -263,21 +245,21 @@ int64_t MiniCpmFlowModel::run_encoder(const int32_t *tok_host, int64_t t_tok, bo
         const ConformerLayerW &w = enc1_[i];
         kernels::flow_layernorm_mod_f32(st.enc_b.get(), w.norm_mha.g, w.norm_mha.b, nullptr, nullptr, st.enc_a.get(),
                                         1, t1, 512, 1e-12f, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.lq.w, w.lq.b, st.enc_q.get(), t1, 512, 512, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.lk.w, w.lk.b, st.enc_k.get(), t1, 512, 512, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.lv.w, w.lv.b, st.enc_v.get(), t1, 512, 512, stream);
+        linear_wmma(st.enc_a.get(), w.lq, st.enc_q.get(), t1, 512, 512, st, stream);
+        linear_wmma(st.enc_a.get(), w.lk, st.enc_k.get(), t1, 512, 512, st, stream);
+        linear_wmma(st.enc_a.get(), w.lv, st.enc_v.get(), t1, 512, 512, st, stream);
         kernels::flow_linear_bias_f32(st.enc_pos_emb.get(), w.lpos.w, nullptr, st.enc_p.get(), L1, 512, 512, stream);
         kernels::flow_relpos_attn_f32(st.enc_q.get(), st.enc_k.get(), st.enc_v.get(), st.enc_p.get(),
                                       w.pos_u, w.pos_v, st.enc1_k[i].get(), st.enc1_v[i].get(), st.enc_c.get(),
                                       t1, st.enc1_past, 8, 64, stream);
-        kernels::flow_linear_bias_f32(st.enc_c.get(), w.lout.w, w.lout.b, st.enc_a.get(), t1, 512, 512, stream);
+        linear_wmma(st.enc_c.get(), w.lout, st.enc_a.get(), t1, 512, 512, st, stream);
         kernels::flow_gated_add_f32(st.enc_b.get(), st.enc_a.get(), nullptr, 1, t1, 512, stream);
 
         kernels::flow_layernorm_mod_f32(st.enc_b.get(), w.norm_ff.g, w.norm_ff.b, nullptr, nullptr, st.enc_a.get(),
                                         1, t1, 512, 1e-12f, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.ff1.w, w.ff1.b, st.enc_ffn.get(), t1, 2048, 512, stream);
+        linear_wmma(st.enc_a.get(), w.ff1, st.enc_ffn.get(), t1, 2048, 512, st, stream);
         kernels::flow_act_f32(st.enc_ffn.get(), t1 * 2048, /*SiLU*/ 0, stream);
-        kernels::flow_linear_bias_f32(st.enc_ffn.get(), w.ff2.w, w.ff2.b, st.enc_a.get(), t1, 512, 2048, stream);
+        linear_wmma(st.enc_ffn.get(), w.ff2, st.enc_a.get(), t1, 512, 2048, st, stream);
         kernels::flow_gated_add_f32(st.enc_b.get(), st.enc_a.get(), nullptr, 1, t1, 512, stream);
     }
     st.enc1_past += t1;
@@ -304,21 +286,21 @@ int64_t MiniCpmFlowModel::run_encoder(const int32_t *tok_host, int64_t t_tok, bo
         const ConformerLayerW &w = enc2_[i];
         kernels::flow_layernorm_mod_f32(st.enc_b.get(), w.norm_mha.g, w.norm_mha.b, nullptr, nullptr, st.enc_a.get(),
                                         1, t2, 512, 1e-12f, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.lq.w, w.lq.b, st.enc_q.get(), t2, 512, 512, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.lk.w, w.lk.b, st.enc_k.get(), t2, 512, 512, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.lv.w, w.lv.b, st.enc_v.get(), t2, 512, 512, stream);
+        linear_wmma(st.enc_a.get(), w.lq, st.enc_q.get(), t2, 512, 512, st, stream);
+        linear_wmma(st.enc_a.get(), w.lk, st.enc_k.get(), t2, 512, 512, st, stream);
+        linear_wmma(st.enc_a.get(), w.lv, st.enc_v.get(), t2, 512, 512, st, stream);
         kernels::flow_linear_bias_f32(st.enc_pos_emb.get(), w.lpos.w, nullptr, st.enc_p.get(), L2, 512, 512, stream);
         kernels::flow_relpos_attn_f32(st.enc_q.get(), st.enc_k.get(), st.enc_v.get(), st.enc_p.get(),
                                       w.pos_u, w.pos_v, st.enc2_k[i].get(), st.enc2_v[i].get(), st.enc_c.get(),
                                       t2, st.enc2_past, 8, 64, stream);
-        kernels::flow_linear_bias_f32(st.enc_c.get(), w.lout.w, w.lout.b, st.enc_a.get(), t2, 512, 512, stream);
+        linear_wmma(st.enc_c.get(), w.lout, st.enc_a.get(), t2, 512, 512, st, stream);
         kernels::flow_gated_add_f32(st.enc_b.get(), st.enc_a.get(), nullptr, 1, t2, 512, stream);
 
         kernels::flow_layernorm_mod_f32(st.enc_b.get(), w.norm_ff.g, w.norm_ff.b, nullptr, nullptr, st.enc_a.get(),
                                         1, t2, 512, 1e-12f, stream);
-        kernels::flow_linear_bias_f32(st.enc_a.get(), w.ff1.w, w.ff1.b, st.enc_ffn.get(), t2, 2048, 512, stream);
+        linear_wmma(st.enc_a.get(), w.ff1, st.enc_ffn.get(), t2, 2048, 512, st, stream);
         kernels::flow_act_f32(st.enc_ffn.get(), t2 * 2048, /*SiLU*/ 0, stream);
-        kernels::flow_linear_bias_f32(st.enc_ffn.get(), w.ff2.w, w.ff2.b, st.enc_a.get(), t2, 512, 2048, stream);
+        linear_wmma(st.enc_ffn.get(), w.ff2, st.enc_a.get(), t2, 512, 2048, st, stream);
         kernels::flow_gated_add_f32(st.enc_b.get(), st.enc_a.get(), nullptr, 1, t2, 512, stream);
     }
     st.enc2_past += t2;
@@ -333,19 +315,8 @@ int64_t MiniCpmFlowModel::run_encoder(const int32_t *tok_host, int64_t t_tok, bo
 
 void MiniCpmFlowModel::run_dit_step(int64_t step_idx, float t_val, int64_t t_mel,
                                     MiniCpmFlowState &st, hipStream_t stream) const {
-    // 1. Sinusoidal timestep embedding for B=2 (same t_val for cond and uncond)
-    std::vector<float> tf(2 * 256);
-    const float t_scaled = t_val * 1000.0f;
-    for (int j = 0; j < 128; ++j) {
-        const float freq = std::exp(-std::log(10000.0f) * (float)j / 128.0f);
-        const float ang = t_scaled * freq;
-        tf[j] = std::cos(ang);
-        tf[128 + j] = std::sin(ang);
-        tf[256 + j] = tf[j];
-        tf[256 + 128 + j] = tf[128 + j];
-    }
-    FAF_HIP_CHECK(hipMemcpyAsync(st.dit_t_freq.get(), tf.data(), tf.size() * sizeof(float), hipMemcpyHostToDevice, stream), "tf H2D");
-    FAF_HIP_CHECK(hipStreamSynchronize(stream), "tf sync");
+    // 1. Sinusoidal timestep embedding directly on GPU (zero sync!)
+    kernels::flow_timestep_emb_f32(t_val, st.dit_t_freq.get(), stream);
 
     kernels::flow_linear_bias_f32(st.dit_t_freq.get(), dit_t_mlp0_.w, dit_t_mlp0_.b, st.dit_t_h.get(), 2, 512, 256, stream);
     kernels::flow_act_f32(st.dit_t_h.get(), 2 * 512, /*SiLU*/ 0, stream);

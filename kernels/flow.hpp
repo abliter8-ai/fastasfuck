@@ -83,4 +83,11 @@ void flow_conv1d_im2col_bf16(const float *x, const float *cache_in, float *cache
                              int64_t B, int64_t T, int64_t c_in, int64_t k,
                              int64_t pad_left, int64_t cache_out_len, hipStream_t stream);
 
+
+// Generate ESPnet relative positional embedding [2*size-1, 512] directly on GPU (zero H2D/sync).
+void flow_espnet_pos_emb_f32(int64_t size, float *out, hipStream_t stream);
+
+// Generate sinusoidal DiT timestep embedding [2, 256] directly on GPU (zero H2D/sync).
+void flow_timestep_emb_f32(float t_val, float *out, hipStream_t stream);
+
 }  // namespace faf::kernels

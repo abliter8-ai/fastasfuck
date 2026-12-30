@@ -46,4 +46,19 @@ void hift_stft16_f32(const float *wav, float *stft_out, int64_t t_wav, hipStream
 void hift_istft16_f32(const float *conv_post, float *wav_out, int64_t t_frames, int64_t t_wav,
                       float audio_limit, hipStream_t stream);
 
+
+// BF16 WMMA bridge helpers for HiFT Conv1d acceleration:
+// im2col: [c_in, t_in] FP32 -> [t_out, c_in * k] BF16 (row-major for vision_linear_bias).
+void hift_conv1d_im2col_bf16(const float *in, uint16_t *col_out,
+                             int64_t c_in, int64_t t_in, int64_t k, int64_t dilation,
+                             int64_t pad_left, int64_t pad_right, hipStream_t stream);
+
+// Transpose [t_out, c_out] BF16 -> [c_out, t_out] FP32 (with optional residual add_to_out).
+void hift_bf16_tc_to_f32_ct(const uint16_t *in_tc, float *out_ct,
+                            int64_t t_out, int64_t c_out, bool add_to_out, hipStream_t stream);
+
+// Standalone Causal SineGen2 + SourceModuleHnNSF: f0 [t_mel] -> harmonic source s [t_mel * 480].
+void hift_source_hn_nsf_f32(const float *f0, const float *l_w, const float *l_b, float *s_out,
+                            int64_t t_mel, hipStream_t stream);
+
 }  // namespace faf::kernels

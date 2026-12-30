@@ -75,4 +75,12 @@ void flow_upsample_btc_f32(const float *in, float *out, int64_t T, int64_t d, in
 // Scale in-place: x[i] *= s
 void flow_scale_f32(float *x, int64_t n, float s, hipStream_t stream);
 
+
+// BF16 WMMA bridge helpers for DiT dense + Conv1d matrix-core acceleration:
+void flow_f32_to_bf16(const float *in, uint16_t *out, int64_t n, hipStream_t stream);
+void flow_bf16_to_f32(const uint16_t *in, float *out, int64_t n, hipStream_t stream);
+void flow_conv1d_im2col_bf16(const float *x, const float *cache_in, float *cache_out, uint16_t *col_out,
+                             int64_t B, int64_t T, int64_t c_in, int64_t k,
+                             int64_t pad_left, int64_t cache_out_len, hipStream_t stream);
+
 }  // namespace faf::kernels

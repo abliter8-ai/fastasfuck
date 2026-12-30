@@ -3,7 +3,9 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "formats/safetensors.hpp"
+#include "common/bf16.hpp"
 #include "kernels/hift.hpp"
+#include "kernels/vision.hpp"
 
 #include <algorithm>
 
@@ -29,7 +31,13 @@ void MiniCpmHiftScratch::ensure(int64_t t_mel) {
     si = DeviceBuffer<float>((size_t)max_feat2, "hift.si");
     si_tmp = DeviceBuffer<float>((size_t)max_feat2, "hift.si_tmp");
     conv_post = DeviceBuffer<float>((size_t)(18 * (t_mel * 120 + 4)), "hift.conv_post");
+    src_buf = DeviceBuffer<float>((size_t)t_wav, "hift.src_buf");
     wav_out = DeviceBuffer<float>((size_t)t_wav, "hift.wav_out");
+    // Max im2col elements: stage 2 resblock k=11, c=64, t=t_mel*120+4 -> 64*11*(t_mel*120+4)
+    const int64_t max_col = std::max<int64_t>(512 * 16 * (t_mel * 8 + 4), 256 * 11 * (t_mel * 40 + 4));
+    const int64_t max_col2 = std::max<int64_t>(max_col, 64 * 11 * (t_mel * 120 + 8));
+    bf16_col = DeviceBuffer<uint16_t>((size_t)max_col2, "hift.bf16_col");
+    bf16_out = DeviceBuffer<uint16_t>((size_t)max_feat2, "hift.bf16_out");
     max_t_mel = t_mel;
 }
 
@@ -45,6 +53,19 @@ const float *MiniCpmHiftVocoder::upload_f32(const SafetensorsFile &sf, const std
     return ptr;
 }
 
+const uint16_t *MiniCpmHiftVocoder::upload_bf16(const SafetensorsFile &sf, const std::string &name) {
+    const TensorInfo &ti = sf.get(name);
+    const auto *src = static_cast<const float *>(sf.data(ti));
+    const int64_t n = ti.numel();
+    std::vector<uint16_t> tmp((size_t)n);
+    for (int64_t i = 0; i < n; ++i) tmp[(size_t)i] = f32_to_bf16_bits(src[i]);
+    DeviceBuffer<uint16_t> buf((size_t)n, "hift.w_bf16");
+    FAF_HIP_CHECK(hipMemcpy(buf.get(), tmp.data(), (size_t)n * 2, hipMemcpyHostToDevice), "hift bf16 H2D");
+    const uint16_t *ptr = buf.get();
+    storage_bf16_.push_back(std::move(buf));
+    return ptr;
+}
+
 MiniCpmHiftVocoder::ConvW MiniCpmHiftVocoder::load_conv(const SafetensorsFile &sf, const std::string &prefix) {
     ConvW c;
     std::vector<int64_t> sh;
@@ -54,7 +75,23 @@ MiniCpmHiftVocoder::ConvW MiniCpmHiftVocoder::load_conv(const SafetensorsFile &s
     c.c_in = sh[1];
     c.k = sh[2];
     c.b = upload_f32(sf, prefix + ".bias");
+    if ((c.c_in * c.k) % 16 == 0) {
+        c.w_bf16 = upload_bf16(sf, prefix + ".weight");
+        c.b_bf16 = upload_bf16(sf, prefix + ".bias");
+    }
     return c;
+}
+
+void MiniCpmHiftVocoder::conv1d_wmma(const float *in, const ConvW &cw, float *out, int64_t t_in, int64_t dilation,
+                                     int64_t pad_left, bool add_to_out, MiniCpmHiftScratch &sc, hipStream_t stream) const {
+    if (cw.w_bf16 && cw.b_bf16 && t_in >= 16) {
+        kernels::hift_conv1d_im2col_bf16(in, sc.bf16_col.get(), cw.c_in, t_in, cw.k, dilation, pad_left, 0, stream);
+        kernels::vision_linear_bias(sc.bf16_col.get(), cw.w_bf16, cw.b_bf16, sc.bf16_out.get(),
+                                    t_in, cw.c_out, cw.c_in * cw.k, kernels::Act::BF16, stream);
+        kernels::hift_bf16_tc_to_f32_ct(sc.bf16_out.get(), out, t_in, cw.c_out, add_to_out, stream);
+    } else {
+        kernels::hift_conv1d_f32(in, cw.w, cw.b, out, cw.c_in, t_in, cw.c_out, cw.k, 1, dilation, pad_left, 0, 0, add_to_out, stream);
+    }
 }
 
 MiniCpmHiftVocoder::ResBlockW MiniCpmHiftVocoder::load_resblock(const SafetensorsFile &sf, const std::string &prefix) {
@@ -78,6 +115,8 @@ MiniCpmHiftVocoder::MiniCpmHiftVocoder(const std::string &path) {
     }
     f0_cls_w_ = upload_f32(sf, "f0_predictor.classifier.weight");
     f0_cls_b_ = upload_f32(sf, "f0_predictor.classifier.bias");
+    src_lin_w_ = upload_f32(sf, "m_source.l_linear.weight");
+    src_lin_b_ = upload_f32(sf, "m_source.l_linear.bias");
 
     conv_pre_ = load_conv(sf, "conv_pre");
     conv_post_ = load_conv(sf, "conv_post");
@@ -110,7 +149,7 @@ void MiniCpmHiftVocoder::predict_f0(const float *mel_dev, int64_t t_mel, MiniCpm
 }
 
 void MiniCpmHiftVocoder::run_resblock(const ResBlockW &rb, const float *in, float *out,
-                                      float *tmp_a, float *tmp_b, int64_t t, hipStream_t stream) const {
+                                      float *tmp_a, float *tmp_b, int64_t t, MiniCpmHiftScratch &sc, hipStream_t stream) const {
     if (out != in) {
         FAF_HIP_CHECK(hipMemcpyAsync(out, in, (size_t)(rb.c * t) * sizeof(float),
                                      hipMemcpyDeviceToDevice, stream), "rb copy");
@@ -120,11 +159,9 @@ void MiniCpmHiftVocoder::run_resblock(const ResBlockW &rb, const float *in, floa
         const int64_t pad1 = (rb.k * dil - dil);  // causal_padding for odd k
         const int64_t pad2 = (rb.k - 1);
         kernels::hift_snake_f32(out, rb.act1[i], tmp_a, rb.c, t, stream);
-        kernels::hift_conv1d_f32(tmp_a, rb.convs1[i].w, rb.convs1[i].b, tmp_b,
-                                 rb.c, t, rb.c, rb.k, 1, dil, pad1, 0, 0, false, stream);
+        conv1d_wmma(tmp_a, rb.convs1[i], tmp_b, t, dil, pad1, false, sc, stream);
         kernels::hift_snake_f32(tmp_b, rb.act2[i], tmp_a, rb.c, t, stream);
-        kernels::hift_conv1d_f32(tmp_a, rb.convs2[i].w, rb.convs2[i].b, out,
-                                 rb.c, t, rb.c, rb.k, 1, 1, pad2, 0, 0, /*add_to_out=*/true, stream);
+        conv1d_wmma(tmp_a, rb.convs2[i], out, t, 1, pad2, true, sc, stream);
     }
 }
 
@@ -151,8 +188,7 @@ void MiniCpmHiftVocoder::decode(const float *mel_dev, const float *source_dev, i
         const int64_t up_t = cur_t * up_rates_[i];
         kernels::hift_upsample_nearest_f32(sc.x.get(), sc.up_tmp.get(), cur_c, cur_t, up_rates_[i], stream);
         const int64_t next_c = ups_[i].c_out;
-        kernels::hift_conv1d_f32(sc.up_tmp.get(), ups_[i].w, ups_[i].b, sc.x.get(),
-                                 cur_c, up_t, next_c, ups_[i].k, 1, 1, ups_[i].k - 1, 0, 0, false, stream);
+        conv1d_wmma(sc.up_tmp.get(), ups_[i], sc.x.get(), up_t, 1, ups_[i].k - 1, false, sc, stream);
         cur_c = next_c;
         cur_t = up_t;
 
@@ -168,12 +204,12 @@ void MiniCpmHiftVocoder::decode(const float *mel_dev, const float *source_dev, i
         const int64_t sd_pad = (sd_stride > 1) ? (sd_stride - 1) : 0;
         kernels::hift_conv1d_f32(sc.s_stft.get(), src_downs_[i].w, src_downs_[i].b, sc.si.get(),
                                  18, t_stft, cur_c, src_downs_[i].k, sd_stride, 1, sd_pad, 0, 0, false, stream);
-        run_resblock(src_resblocks_[i], sc.si.get(), sc.si.get(), sc.res_a.get(), sc.res_b.get(), cur_t, stream);
+        run_resblock(src_resblocks_[i], sc.si.get(), sc.si.get(), sc.res_a.get(), sc.res_b.get(), cur_t, sc, stream);
         kernels::hift_axpby_f32(sc.x.get(), sc.si.get(), cur_c * cur_t, 1.0f, 1.0f, stream);
 
         // Average of 3 resblocks
         for (int j = 0; j < 3; ++j) {
-            run_resblock(resblocks_[i * 3 + j], sc.x.get(), sc.si_tmp.get(), sc.res_a.get(), sc.res_b.get(), cur_t, stream);
+            run_resblock(resblocks_[i * 3 + j], sc.x.get(), sc.si_tmp.get(), sc.res_a.get(), sc.res_b.get(), cur_t, sc, stream);
             if (j == 0) {
                 FAF_HIP_CHECK(hipMemcpyAsync(sc.res_sum.get(), sc.si_tmp.get(), (size_t)(cur_c * cur_t) * sizeof(float),
                                              hipMemcpyDeviceToDevice, stream), "rb sum0");
@@ -191,6 +227,13 @@ void MiniCpmHiftVocoder::decode(const float *mel_dev, const float *source_dev, i
     kernels::hift_conv1d_f32(sc.x.get(), conv_post_.w, conv_post_.b, sc.conv_post.get(),
                              cur_c, cur_t, 18, conv_post_.k, 1, 1, conv_post_.k - 1, 0, 0, false, stream);
     kernels::hift_istft16_f32(sc.conv_post.get(), sc.wav_out.get(), cur_t, t_wav, 0.99f, stream);
+}
+
+void MiniCpmHiftVocoder::synthesize(const float *mel_dev, int64_t t_mel, MiniCpmHiftScratch &sc,
+                                    hipStream_t stream) const {
+    predict_f0(mel_dev, t_mel, sc, stream);
+    kernels::hift_source_hn_nsf_f32(sc.f0_out.get(), src_lin_w_, src_lin_b_, sc.src_buf.get(), t_mel, stream);
+    decode(mel_dev, sc.src_buf.get(), t_mel, sc, stream);
 }
 
 }  // namespace faf

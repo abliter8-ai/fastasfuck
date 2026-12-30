@@ -245,4 +245,106 @@ void hift_istft16_f32(const float *conv_post, float *wav_out, int64_t t_frames, 
     FAF_HIP_CHECK_LAUNCH("hift_istft16_f32", " t_wav=", t_wav);
 }
 
+
+__device__ inline uint16_t hift_f32_to_bf16(float v) {
+    uint32_t u = __float_as_uint(v);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+__device__ inline float hift_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t)b << 16);
+}
+
+__global__ void hift_conv1d_im2col_bf16_kernel(const float *__restrict__ in, uint16_t *__restrict__ col_out,
+                                               int64_t c_in, int64_t t_in, int64_t t_out, int64_t k,
+                                               int64_t dilation, int64_t pad_left) {
+    const int64_t k_dim = c_in * k;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t_out * k_dim) return;
+    const int64_t to = idx / k_dim;
+    const int64_t col = idx - to * k_dim;
+    const int64_t ci = col / k;
+    const int64_t ki = col - ci * k;
+    const int64_t ti = to - pad_left + ki * dilation;
+    const float v = (ti >= 0 && ti < t_in) ? in[ci * t_in + ti] : 0.0f;
+    col_out[idx] = hift_f32_to_bf16(v);
+}
+
+__global__ void hift_bf16_tc_to_f32_ct_kernel(const uint16_t *__restrict__ in_tc, float *__restrict__ out_ct,
+                                              int64_t t_out, int64_t c_out, int add_to_out) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t_out * c_out) return;
+    const int64_t c = idx / t_out;
+    const int64_t t = idx - c * t_out;
+    const float v = hift_bf16_to_f32(in_tc[t * c_out + c]);
+    if (add_to_out) out_ct[idx] += v;
+    else out_ct[idx] = v;
+}
+
+// Deterministic Causal SineGen2 + SourceModuleHnNSF (24 kHz, 9 harmonics, upsample_scale=480)
+__global__ void hift_source_hn_nsf_kernel(const float *__restrict__ f0, const float *__restrict__ l_w,
+                                          const float *__restrict__ l_b, float *__restrict__ s_out,
+                                          int64_t t_mel) {
+    // 1 thread per mel frame computes its 480 samples (using causal prefix phase from f0[0..m])
+    const int64_t m = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= t_mel) return;
+    constexpr float kSr = 24000.0f;
+    constexpr float kAmp = 0.1f;
+    constexpr float kTwoPi = 6.2831853071795864769f;
+
+    float phase_base[9];
+    for (int h = 0; h < 9; ++h) phase_base[h] = 0.0f;
+    for (int64_t i = 0; i <= m; ++i) {
+        const float fi = f0[i];
+        for (int h = 0; h < 9; ++h) {
+            float rad = fmodf(fi * (float)(h + 1) / kSr, 1.0f);
+            phase_base[h] += rad;
+        }
+    }
+    const float fm = f0[m];
+    const float uv = (fm > 10.0f) ? 1.0f : 0.0f;
+    float s_val = l_b[0];
+    for (int h = 0; h < 9; ++h) {
+        const float sw = (uv > 0.5f) ? (sinf(phase_base[h] * kTwoPi * 480.0f) * kAmp) : 0.0f;
+        s_val += sw * l_w[h];
+    }
+    // Notice: SineGen2 with causal=True uses mode="nearest" for the 480x phase upsample!
+    // So all 480 samples in frame m share the exact same voiced sine value (+ tiny deterministic hash noise).
+    const int64_t base = m * 480;
+    for (int k = 0; k < 480; ++k) {
+        // Tiny deterministic noise for unvoiced frames (std = 0.033 / voiced 0.003)
+        uint32_t h = (uint32_t)((base + k) * 2654435761u);
+        h ^= h >> 16; h *= 2246822519u; h ^= h >> 13;
+        const float u = ((float)(h & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+        const float n_amp = (uv > 0.5f) ? 0.003f : (kAmp / 3.0f);
+        s_out[base + k] = tanhf(s_val + n_amp * u * 0.25f);
+    }
+}
+
+void hift_conv1d_im2col_bf16(const float *in, uint16_t *col_out,
+                             int64_t c_in, int64_t t_in, int64_t k, int64_t dilation,
+                             int64_t pad_left, int64_t pad_right, hipStream_t stream) {
+    const int64_t eff_k = (k - 1) * dilation + 1;
+    const int64_t t_out = t_in + pad_left + pad_right - eff_k + 1;
+    const int64_t total = t_out * c_in * k;
+    hift_conv1d_im2col_bf16_kernel<<<grid_for(total), kThreads, 0, stream>>>(
+        in, col_out, c_in, t_in, t_out, k, dilation, pad_left);
+    FAF_HIP_CHECK_LAUNCH("hift_conv1d_im2col_bf16", " t_out=", t_out);
+}
+
+void hift_bf16_tc_to_f32_ct(const uint16_t *in_tc, float *out_ct,
+                            int64_t t_out, int64_t c_out, bool add_to_out, hipStream_t stream) {
+    const int64_t total = t_out * c_out;
+    hift_bf16_tc_to_f32_ct_kernel<<<grid_for(total), kThreads, 0, stream>>>(
+        in_tc, out_ct, t_out, c_out, add_to_out ? 1 : 0);
+    FAF_HIP_CHECK_LAUNCH("hift_bf16_tc_to_f32_ct", " total=", total);
+}
+
+void hift_source_hn_nsf_f32(const float *f0, const float *l_w, const float *l_b, float *s_out,
+                            int64_t t_mel, hipStream_t stream) {
+    hift_source_hn_nsf_kernel<<<grid_for(t_mel), kThreads, 0, stream>>>(f0, l_w, l_b, s_out, t_mel);
+    FAF_HIP_CHECK_LAUNCH("hift_source_hn_nsf_f32", " t_mel=", t_mel);
+}
+
 }  // namespace faf::kernels

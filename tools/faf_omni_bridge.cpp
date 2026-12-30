@@ -1,17 +1,23 @@
 #include "common/check.hpp"
 #include "runtime/minicpm_audio.hpp"
+#include "runtime/minicpm_flow.hpp"
+#include "runtime/minicpm_hift.hpp"
+#include "runtime/minicpm_tts.hpp"
 #include "runtime/minicpm_vision.hpp"
 #include "runtime/qwen35moe.hpp"
 #include "third_party/cpp-httplib/httplib.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <string>
 #include <netinet/tcp.h>
+#include <random>
+#include <string>
 #include <sys/socket.h>
 #include <vector>
 
@@ -19,29 +25,25 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: faf_omni_bridge <weights.faf> [port=8736] [capacity=32768] "
-                     "[--vision <vision.faf>] [--audio <audio.faf>]\n");
+                     "[--vision <vision.faf>] [--audio <audio.faf>] [--tts <tts.faf>] "
+                     "[--flow <flow.safetensors>] [--hift <hift.safetensors>]\n");
         return 1;
     }
     const std::string weights = argv[1];
     int port = 8736;
     int64_t capacity = 32768;
-    std::string vision_path;
-    std::string audio_path;
+    std::string vision_path, audio_path, tts_path, flow_path, hift_path;
 
     int pos_idx = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--vision" && i + 1 < argc) {
-            vision_path = argv[++i];
-        } else if (a == "--audio" && i + 1 < argc) {
-            audio_path = argv[++i];
-        } else if (pos_idx == 0) {
-            port = std::atoi(argv[i]);
-            ++pos_idx;
-        } else if (pos_idx == 1) {
-            capacity = std::atoll(argv[i]);
-            ++pos_idx;
-        }
+        if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+        else if (a == "--audio" && i + 1 < argc) audio_path = argv[++i];
+        else if (a == "--tts" && i + 1 < argc) tts_path = argv[++i];
+        else if (a == "--flow" && i + 1 < argc) flow_path = argv[++i];
+        else if (a == "--hift" && i + 1 < argc) hift_path = argv[++i];
+        else if (pos_idx == 0) { port = std::atoi(argv[i]); ++pos_idx; }
+        else if (pos_idx == 1) { capacity = std::atoll(argv[i]); ++pos_idx; }
     }
 
     auto t0 = std::chrono::steady_clock::now();
@@ -51,15 +53,33 @@ int main(int argc, char **argv) {
 
     std::unique_ptr<faf::MiniCpmVisionTower> vision;
     faf::MiniCpmVisionScratch vis_sc;
-    if (!vision_path.empty()) {
-        vision = std::make_unique<faf::MiniCpmVisionTower>(vision_path);
-    }
+    if (!vision_path.empty()) vision = std::make_unique<faf::MiniCpmVisionTower>(vision_path);
 
     std::unique_ptr<faf::MiniCpmAudioTower> audio;
     faf::MiniCpmAudioState aud_st;
-    if (!audio_path.empty()) {
-        audio = std::make_unique<faf::MiniCpmAudioTower>(audio_path);
+    if (!audio_path.empty()) audio = std::make_unique<faf::MiniCpmAudioTower>(audio_path);
+
+    std::unique_ptr<faf::MiniCpmTtsModel> tts;
+    faf::MiniCpmTtsState tts_st;
+    if (!tts_path.empty()) tts = std::make_unique<faf::MiniCpmTtsModel>(tts_path);
+
+    std::unique_ptr<faf::MiniCpmFlowModel> flow;
+    faf::MiniCpmFlowState flow_st;
+    if (!flow_path.empty()) flow = std::make_unique<faf::MiniCpmFlowModel>(flow_path);
+
+    std::unique_ptr<faf::MiniCpmHiftVocoder> hift;
+    faf::MiniCpmHiftScratch hift_st;
+    if (!hift_path.empty()) hift = std::make_unique<faf::MiniCpmHiftVocoder>(hift_path);
+
+    // Deterministic standard-normal rand_noise [80, 4096] for Flow Matching
+    constexpr int64_t kNoiseLen = 4096;
+    std::vector<float> flow_noise((size_t)(80 * kNoiseLen));
+    {
+        std::mt19937 rng(42);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        for (float &v : flow_noise) v = dist(rng);
     }
+    std::vector<float> active_spk(192, 0.0f);
 
     hipStream_t tower_stream = nullptr;
     FAF_HIP_CHECK(hipStreamCreate(&tower_stream), "tower_stream create");
@@ -67,11 +87,13 @@ int main(int argc, char **argv) {
     auto t1 = std::chrono::steady_clock::now();
     double boot_s = std::chrono::duration<double>(t1 - t0).count();
     const int64_t D = model.dims().d;
+    const bool t2w_native = (flow != nullptr && hift != nullptr);
     std::fprintf(stderr,
-                 "[faf_omni_bridge] loaded %s (layers=%lld, d=%lld, cap=%lld, vision=%s, audio=%s) in %.2fs, "
-                 "listening on 127.0.0.1:%d\n",
+                 "[faf_omni_bridge] loaded %s (layers=%lld, d=%lld, cap=%lld, vision=%s, audio=%s, tts=%s, t2w=%s) "
+                 "in %.2fs, listening on 127.0.0.1:%d\n",
                  weights.c_str(), (long long)model.dims().layers, (long long)D, (long long)capacity,
-                 vision ? "native-hip" : "off", audio ? "native-hip" : "off", boot_s, port);
+                 vision ? "native-hip" : "off", audio ? "native-hip" : "off",
+                 tts ? "native-hip" : "off", t2w_native ? "native-hip" : "off", boot_s, port);
 
     std::mutex mu;
     httplib::Server svr;
@@ -84,12 +106,15 @@ int main(int argc, char **argv) {
 
     svr.Get("/health", [&](const httplib::Request &, httplib::Response &res) {
         std::lock_guard<std::mutex> lk(mu);
-        char buf[384];
+        char buf[512];
         std::snprintf(buf, sizeof(buf),
                       "{\"status\":\"ok\",\"pos\":%lld,\"d\":%lld,\"layers\":%lld,\"capacity\":%lld,"
-                      "\"vision_native\":%s,\"audio_native\":%s,\"audio_pos\":%lld}",
+                      "\"vision_native\":%s,\"audio_native\":%s,\"tts_native\":%s,\"token2wav_native\":%s,"
+                      "\"audio_pos\":%lld,\"tts_pos\":%lld}",
                       (long long)session.pos(0), (long long)D, (long long)model.dims().layers, (long long)capacity,
-                      vision ? "true" : "false", audio ? "true" : "false", (long long)aud_st.past_len);
+                      vision ? "true" : "false", audio ? "true" : "false",
+                      tts ? "true" : "false", t2w_native ? "true" : "false",
+                      (long long)aud_st.past_len, (long long)tts_st.past_len);
         res.set_content(buf, "application/json");
     });
 
@@ -97,7 +122,8 @@ int main(int argc, char **argv) {
         std::lock_guard<std::mutex> lk(mu);
         session.reset(0);
         aud_st.reset();
-        res.set_content("{\"pos\":0,\"audio_pos\":0}", "application/json");
+        tts_st.reset();
+        res.set_content("{\"pos\":0,\"audio_pos\":0,\"tts_pos\":0}", "application/json");
     });
 
     svr.Post("/v1/omni/hidden", [&](const httplib::Request &req, httplib::Response &res) {
@@ -143,7 +169,6 @@ int main(int argc, char **argv) {
             res.set_content("{\"error\":\"bad grid or body byte length for BF16 pixel_values\"}", "application/json");
             return;
         }
-
         const int64_t out_rows = (grid_h / 4) * (grid_w / 4);
         const int64_t out_dim = vision->dims().out_hidden;
         std::string out((size_t)(out_rows * out_dim) * 2, '\0');
@@ -158,11 +183,9 @@ int main(int argc, char **argv) {
                                      hipMemcpyDeviceToHost, tower_stream), "vision D2H");
         FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "vision sync");
         auto s1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(s1 - s0).count();
-
         res.set_header("X-Out-Rows", std::to_string(out_rows));
         res.set_header("X-Out-Dim", std::to_string(out_dim));
-        res.set_header("X-Faf-Ms", std::to_string(ms));
+        res.set_header("X-Faf-Ms", std::to_string(std::chrono::duration<double, std::milli>(s1 - s0).count()));
         res.set_content(std::move(out), "application/octet-stream");
     });
 
@@ -205,13 +228,124 @@ int main(int argc, char **argv) {
                                      hipMemcpyDeviceToHost, tower_stream), "audio D2H");
         FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "audio sync");
         auto s1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(s1 - s0).count();
-
         res.set_header("X-Out-Rows", std::to_string(out_rows));
         res.set_header("X-Out-Dim", std::to_string(out_dim));
         res.set_header("X-Audio-Pos", std::to_string(aud_st.past_len));
-        res.set_header("X-Faf-Ms", std::to_string(ms));
+        res.set_header("X-Faf-Ms", std::to_string(std::chrono::duration<double, std::milli>(s1 - s0).count()));
         res.set_content(std::move(out), "application/octet-stream");
+    });
+
+    svr.Post("/v1/omni/tts_forward", [&](const httplib::Request &req, httplib::Response &res) {
+        if (!tts) {
+            res.status = 503;
+            res.set_content("{\"error\":\"native tts model not loaded\"}", "application/json");
+            return;
+        }
+        const bool do_reset = (req.has_param("reset") && req.get_param_value("reset") == "1");
+        std::lock_guard<std::mutex> lk(mu);
+        auto s0 = std::chrono::steady_clock::now();
+        if (do_reset) tts_st.reset();
+        if (req.has_param("token_id")) {
+            const int32_t tid = std::stoi(req.get_param_value("token_id"));
+            tts->forward_code_token(tid, tts_st, tower_stream);
+        } else {
+            const size_t row_bytes = (size_t)tts->dims().hidden * 2;
+            if (req.body.empty() || (req.body.size() % row_bytes) != 0) {
+                res.status = 400;
+                res.set_content("{\"error\":\"bad tts embeds body\"}", "application/json");
+                return;
+            }
+            const int64_t t_new = (int64_t)(req.body.size() / row_bytes);
+            tts_st.ensure(tts->dims(), t_new, faf::kernels::Act::BF16);
+            FAF_HIP_CHECK(hipMemcpyAsync(tts_st.x.get(), req.body.data(), req.body.size(),
+                                         hipMemcpyHostToDevice, tower_stream), "tts H2D");
+            tts->forward_embeds(reinterpret_cast<const uint16_t *>(tts_st.x.get()), t_new, tts_st, tower_stream);
+        }
+        std::string out((size_t)tts->dims().vocab_code * 2, '\0');
+        FAF_HIP_CHECK(hipMemcpyAsync(out.data(), tts_st.logits.get(), out.size(),
+                                     hipMemcpyDeviceToHost, tower_stream), "tts D2H");
+        FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "tts sync");
+        auto s1 = std::chrono::steady_clock::now();
+        res.set_header("X-Tts-Pos", std::to_string(tts_st.past_len));
+        res.set_header("X-Faf-Ms", std::to_string(std::chrono::duration<double, std::milli>(s1 - s0).count()));
+        res.set_content(std::move(out), "application/octet-stream");
+    });
+
+    svr.Post("/v1/omni/token2wav_setup", [&](const httplib::Request &req, httplib::Response &res) {
+        if (!t2w_native) {
+            res.status = 503;
+            res.set_content("{\"error\":\"native token2wav not loaded\"}", "application/json");
+            return;
+        }
+        if (req.body.size() < 8) {
+            res.status = 400;
+            res.set_content("{\"error\":\"body too short\"}", "application/json");
+            return;
+        }
+        int32_t t_pt = 0, t_pf = 0;
+        std::memcpy(&t_pt, req.body.data(), 4);
+        std::memcpy(&t_pf, req.body.data() + 4, 4);
+        const size_t expected = 8 + (size_t)t_pt * 4 + (size_t)t_pf * 80 * 4 + 192 * 4;
+        if (t_pt < 3 || t_pf < 1 || req.body.size() != expected) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad token2wav_setup payload size\"}", "application/json");
+            return;
+        }
+        const auto *pt = reinterpret_cast<const int32_t *>(req.body.data() + 8);
+        const auto *pf = reinterpret_cast<const float *>(req.body.data() + 8 + (size_t)t_pt * 4);
+        const auto *spk = reinterpret_cast<const float *>(req.body.data() + 8 + (size_t)t_pt * 4 + (size_t)t_pf * 80 * 4);
+
+        std::vector<int32_t> pt_cat(pt, pt + t_pt);
+        for (int i = 0; i < 3; ++i) pt_cat.push_back(pt[i]);
+
+        std::lock_guard<std::mutex> lk(mu);
+        auto s0 = std::chrono::steady_clock::now();
+        std::memcpy(active_spk.data(), spk, 192 * sizeof(float));
+        flow->setup_cache(pt_cat.data(), (int64_t)pt_cat.size(), pf, t_pf, active_spk.data(),
+                          flow_noise.data(), kNoiseLen, flow_st, tower_stream);
+        FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "t2w setup sync");
+        auto s1 = std::chrono::steady_clock::now();
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "{\"status\":\"ok\",\"prompt_mel_frames\":%d,\"ms\":%.2f}",
+                      t_pf, std::chrono::duration<double, std::milli>(s1 - s0).count());
+        res.set_content(buf, "application/json");
+    });
+
+    svr.Post("/v1/omni/token2wav_chunk", [&](const httplib::Request &req, httplib::Response &res) {
+        if (!t2w_native) {
+            res.status = 503;
+            res.set_content("{\"error\":\"native token2wav not loaded\"}", "application/json");
+            return;
+        }
+        if (req.body.empty() || (req.body.size() % 4) != 0) {
+            res.status = 400;
+            res.set_content("{\"error\":\"body must be non-empty int32 tokens\"}", "application/json");
+            return;
+        }
+        const int64_t t_tok = (int64_t)(req.body.size() / 4);
+        const bool last_chunk = (req.has_param("last_chunk") && req.get_param_value("last_chunk") == "1");
+        const auto *tok = reinterpret_cast<const int32_t *>(req.body.data());
+
+        std::lock_guard<std::mutex> lk(mu);
+        auto s0 = std::chrono::steady_clock::now();
+        const int64_t t_mel = flow->inference_chunk(tok, t_tok, active_spk.data(), flow_noise.data(), kNoiseLen,
+                                                    last_chunk, flow_st, tower_stream);
+        hift->synthesize(flow_st.mel_out_ct.get(), t_mel, hift_st, tower_stream);
+        const int64_t n_samples = t_mel * 480;
+        std::vector<float> wav((size_t)n_samples);
+        FAF_HIP_CHECK(hipMemcpyAsync(wav.data(), hift_st.wav_out.get(), (size_t)n_samples * sizeof(float),
+                                     hipMemcpyDeviceToHost, tower_stream), "t2w D2H");
+        FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "t2w chunk sync");
+        std::string pcm((size_t)n_samples * 2, '\0');
+        auto *pcm16 = reinterpret_cast<int16_t *>(pcm.data());
+        for (int64_t i = 0; i < n_samples; ++i) {
+            const float c = std::max(-1.0f, std::min(1.0f, wav[(size_t)i]));
+            pcm16[i] = (int16_t)std::lrint(c * 32767.0f);
+        }
+        auto s1 = std::chrono::steady_clock::now();
+        res.set_header("X-Samples", std::to_string(n_samples));
+        res.set_header("X-Faf-Ms", std::to_string(std::chrono::duration<double, std::milli>(s1 - s0).count()));
+        res.set_content(std::move(pcm), "application/octet-stream");
     });
 
     svr.listen("127.0.0.1", port);

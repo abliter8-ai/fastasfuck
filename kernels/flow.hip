@@ -295,56 +295,82 @@ __global__ void flow_dit_qknorm_kv_store_kernel(const float *__restrict__ k, con
     }
 }
 
-__global__ void flow_dit_attn_kernel(const float *__restrict__ q, const float *__restrict__ qn_g,
-                                     const float *__restrict__ qn_b, const float *__restrict__ k_cache,
-                                     const float *__restrict__ v_cache, float *__restrict__ out,
-                                     int64_t t_new, int64_t total_kv, int64_t max_kv,
-                                     int64_t heads, int64_t hd, float scale) {
-    const int64_t bt = (int64_t)blockIdx.x;
+constexpr int kDitAttnWaves = 8;
+constexpr int kDitAttnTileK = 32;
+
+__global__ void __launch_bounds__(256)
+flow_dit_attn_kernel(const float *__restrict__ q, const float *__restrict__ qn_g,
+                     const float *__restrict__ qn_b, const float *__restrict__ k_cache,
+                     const float *__restrict__ v_cache, float *__restrict__ out,
+                     int64_t t_new, int64_t total_kv, int64_t max_kv,
+                     int64_t heads, int64_t hd, float scale) {
+    __shared__ float sk[kDitAttnTileK][64];
+    __shared__ float sv[kDitAttnTileK][64];
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t b = (int64_t)blockIdx.z;
     const int64_t h = (int64_t)blockIdx.y;
-    const int lane = (int)threadIdx.x;
-    const int64_t b = bt / t_new;
+    const int64_t r = (int64_t)blockIdx.x * kDitAttnWaves + wid;
     const int64_t d = heads * hd;
     const int64_t h_off = h * hd;
+    const bool active = (r < t_new);
 
-    const float *q_row = q + bt * d + h_off;
-    float qv[4] = {0, 0, 0, 0}, ov[4] = {0, 0, 0, 0};
-    float sum = 0.0f;
-    int e = 0;
-    for (int64_t i = lane; i < hd; i += 32) { qv[e] = q_row[i]; sum += qv[e]; ++e; }
-    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
-    const float mean = sum / (float)hd;
-    float sq = 0.0f;
-    e = 0;
-    for (int64_t i = lane; i < hd; i += 32) { float c = qv[e++] - mean; sq += c * c; }
-    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 32);
-    const float inv = rsqrtf(sq / (float)hd + 1e-5f);
-    e = 0;
-    for (int64_t i = lane; i < hd; i += 32) { qv[e] = (qv[e] - mean) * inv * qn_g[i] + qn_b[i]; ++e; }
+    float q0 = 0.0f, q1 = 0.0f, o0 = 0.0f, o1 = 0.0f;
+    if (active) {
+        const float *q_row = q + (b * t_new + r) * d + h_off;
+        q0 = q_row[lane];
+        q1 = q_row[lane + 32];
+        float sum = q0 + q1;
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 32);
+        const float mean = sum * (1.0f / 64.0f);
+        float c0 = q0 - mean, c1 = q1 - mean;
+        float sq = c0 * c0 + c1 * c1;
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 32);
+        const float inv = rsqrtf(sq * (1.0f / 64.0f) + 1e-5f);
+        q0 = c0 * inv * qn_g[lane] + qn_b[lane];
+        q1 = c1 * inv * qn_g[lane + 32] + qn_b[lane + 32];
+    }
 
     float m = -1e30f, l = 0.0f;
     const float *kc_b = k_cache + b * max_kv * d + h_off;
     const float *vc_b = v_cache + b * max_kv * d + h_off;
-    for (int64_t c = 0; c < total_kv; ++c) {
-        const float *k_row = kc_b + c * d;
-        float dot = 0.0f;
-        e = 0;
-        for (int64_t i = lane; i < hd; i += 32) dot += qv[e++] * k_row[i];
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        const float s = dot * scale;
-        const float m_new = (s > m) ? s : m;
-        const float alpha = expf(m - m_new);
-        const float beta = expf(s - m_new);
-        const float *v_row = vc_b + c * d;
-        e = 0;
-        for (int64_t i = lane; i < hd; i += 32) { ov[e] = ov[e] * alpha + beta * v_row[i]; ++e; }
-        l = l * alpha + beta;
-        m = m_new;
+
+    for (int64_t k0 = 0; k0 < total_kv; k0 += kDitAttnTileK) {
+        const int kn = (int)min<int64_t>(kDitAttnTileK, total_kv - k0);
+        // Cooperative load of [kn, 64] K and V into LDS (256 threads -> 8 floats each)
+        for (int idx = tid; idx < kn * 64; idx += 256) {
+            const int tk = idx >> 6;
+            const int j = idx & 63;
+            sk[tk][j] = kc_b[(k0 + tk) * d + j];
+            sv[tk][j] = vc_b[(k0 + tk) * d + j];
+        }
+        __syncthreads();
+
+        if (active) {
+            for (int tk = 0; tk < kn; ++tk) {
+                float dot = q0 * sk[tk][lane] + q1 * sk[tk][lane + 32];
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+                const float s = dot * scale;
+                const float m_new = (s > m) ? s : m;
+                const float alpha = expf(m - m_new);
+                const float beta = expf(s - m_new);
+                o0 = o0 * alpha + beta * sv[tk][lane];
+                o1 = o1 * alpha + beta * sv[tk][lane + 32];
+                l = l * alpha + beta;
+                m = m_new;
+            }
+        }
+        __syncthreads();
     }
-    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    float *o_row = out + bt * d + h_off;
-    e = 0;
-    for (int64_t i = lane; i < hd; i += 32) o_row[i] = ov[e++] * inv_l;
+
+    if (active) {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float *o_row = out + (b * t_new + r) * d + h_off;
+        o_row[lane] = o0 * inv_l;
+        o_row[lane + 32] = o1 * inv_l;
+    }
 }
 
 __global__ void flow_pack_dit_cfg_kernel(const float *__restrict__ x, const float *__restrict__ mu,
@@ -466,10 +492,11 @@ void flow_dit_attn_f32(const float *q, const float *k, const float *v,
     const int64_t max_kv = 2048;
     const int64_t total_kv = past_len + t_new;
     const float scale = (float)(1.0 / std::sqrt((double)hd));
-    const dim3 grid((unsigned)(B * t_new), (unsigned)heads);
-    flow_dit_qknorm_kv_store_kernel<<<grid, dim3(32), 0, stream>>>(
+    const dim3 grid_kv((unsigned)(B * t_new), (unsigned)heads);
+    flow_dit_qknorm_kv_store_kernel<<<grid_kv, dim3(32), 0, stream>>>(
         k, v, kn_g, kn_b, k_cache, v_cache, t_new, past_len, max_kv, heads, hd);
-    flow_dit_attn_kernel<<<grid, dim3(32), 0, stream>>>(
+    const dim3 grid_a((unsigned)((t_new + kDitAttnWaves - 1) / kDitAttnWaves), (unsigned)heads, (unsigned)B);
+    flow_dit_attn_kernel<<<grid_a, dim3(256), 0, stream>>>(
         q, qn_g, qn_b, k_cache, v_cache, out, t_new, total_kv, max_kv, heads, hd, scale);
     FAF_HIP_CHECK_LAUNCH("flow_dit_attn_f32", " total_kv=", total_kv);
 }
@@ -572,6 +599,43 @@ void flow_conv1d_im2col_bf16(const float *x, const float *cache_in, float *cache
             x, cache_in, cache_out, B, T, pad_left, cache_out_len, c_in);
     }
     FAF_HIP_CHECK_LAUNCH("flow_conv1d_im2col_bf16", " t_out=", t_out);
+}
+
+
+__global__ void flow_espnet_pos_emb_kernel(int64_t size, float *__restrict__ out) {
+    const int64_t L = 2 * size - 1;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= L * 256) return;
+    const int64_t row = idx / 256;
+    const int64_t j = idx - row * 256;
+    const float pos = (row < size) ? (float)(size - 1 - row) : (float)(-(row - size + 1));
+    const float div_term = expf((float)(2 * j) * (-9.210340371976184f / 512.0f));
+    const float ang = pos * div_term;
+    out[row * 512 + 2 * j] = sinf(ang);
+    out[row * 512 + 2 * j + 1] = cosf(ang);
+}
+
+__global__ void flow_timestep_emb_kernel(float t_scaled, float *__restrict__ out) {
+    const int j = (int)threadIdx.x;
+    if (j >= 128) return;
+    const float freq = expf(-9.210340371976184f * (float)j / 128.0f);
+    const float ang = t_scaled * freq;
+    const float c = cosf(ang), s = sinf(ang);
+    out[j] = c;
+    out[128 + j] = s;
+    out[256 + j] = c;
+    out[256 + 128 + j] = s;
+}
+
+void flow_espnet_pos_emb_f32(int64_t size, float *out, hipStream_t stream) {
+    const int64_t total = (2 * size - 1) * 256;
+    flow_espnet_pos_emb_kernel<<<grid_for(total), kThreads, 0, stream>>>(size, out);
+    FAF_HIP_CHECK_LAUNCH("flow_espnet_pos_emb_f32", " size=", size);
+}
+
+void flow_timestep_emb_f32(float t_val, float *out, hipStream_t stream) {
+    flow_timestep_emb_kernel<<<dim3(1), dim3(128), 0, stream>>>(t_val * 1000.0f, out);
+    FAF_HIP_CHECK_LAUNCH("flow_timestep_emb_f32", " t=", t_val);
 }
 
 }  // namespace faf::kernels

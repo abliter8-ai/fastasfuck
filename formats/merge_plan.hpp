@@ -19,7 +19,7 @@
 
 namespace faf {
 
-enum class Arch { Qwen4Exp, Qwen4Moe };  // qwen4_exp (125B), qwen4_moe (35B-A3B)
+enum class Arch { Qwen4Exp, Qwen4Moe, Qwen35Moe };  // qwen4_exp (125B), qwen4_moe (35B-A3B), qwen3_5_moe
 enum class LayerKind { LinearAttention, FullAttention };
 
 struct MergeGroup {

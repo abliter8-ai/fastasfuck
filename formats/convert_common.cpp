@@ -137,9 +137,32 @@ private:
 
 // ---------------------------------------------------------------- the source checkpoint
 
+std::string remap_qwen35_name(const std::string &name) {
+    if (name.rfind("llm.model.", 0) == 0) return "model.language_model." + name.substr(10);
+    if (name == "llm.lm_head.weight") return "lm_head.weight";
+    if (name.rfind("llm.lm_head.", 0) == 0) return "lm_head." + name.substr(12);
+    if (name.rfind("model.", 0) == 0 && name.rfind("model.language_model.", 0) != 0 &&
+        name.rfind("model.visual.", 0) != 0)
+        return "model.language_model." + name.substr(6);
+    return name;
+}
+
+std::string remap_qwen35_prebuilt_base(const std::string &base) {
+    if (base.rfind("llm.model.", 0) == 0) return "model.language_model." + base.substr(10);
+    if (base == "llm.lm_head.weight") return "lm_head.weight";
+    if (base.rfind("model.", 0) == 0 && base.rfind("model.language_model.", 0) != 0)
+        return "model.language_model." + base.substr(6);
+    return base;
+}
+
+bool is_qwen35_skipped_prefix(const std::string &n) {
+    return n.rfind("model.visual.", 0) == 0 || n.rfind("vpm.", 0) == 0 || n.rfind("resampler.", 0) == 0 ||
+           n.rfind("apm.", 0) == 0 || n.rfind("audio_projection_layer.", 0) == 0 || n.rfind("tts.", 0) == 0;
+}
+
 class Source {
 public:
-    explicit Source(const std::string &dir) : dir_(dir) {
+    explicit Source(const std::string &dir, bool remap_qwen35 = false) : dir_(dir) {
         FAF_CHECK(fs::is_directory(dir), "convert: source '", dir, "' is not a directory");
         std::vector<std::string> paths;
         for (const auto &e : fs::directory_iterator(dir))
@@ -155,7 +178,8 @@ public:
             FAF_CHECK(fd >= 0, "convert: open '", p, "' failed: ", std::strerror(errno));
             fds_.push_back(fd);
             for (const TensorInfo &ti : files_.back()->tensors()) {
-                auto [it, fresh] = where_.emplace(ti.name, std::make_pair(files_.size() - 1, &ti));
+                const std::string key = remap_qwen35 ? remap_qwen35_name(ti.name) : ti.name;
+                auto [it, fresh] = where_.emplace(key, std::make_pair(files_.size() - 1, &ti));
                 FAF_CHECK(fresh, "convert: tensor '", ti.name, "' is in two shards ('",
                             files_[it->second.first]->path(), "' and '", p, "')");
                 bytes_ += ti.byte_length;
@@ -269,7 +293,7 @@ private:
 // components directly from *.safetensors shards without re-quantizing. Generic over Q4/Q5/Q6/Q8.
 class PrebuiltStore {
 public:
-    explicit PrebuiltStore(const std::string &dir) : dir_(dir) {
+    explicit PrebuiltStore(const std::string &dir, bool remap_qwen35 = false) : dir_(dir) {
         FAF_CHECK(fs::is_directory(dir), "convert --prebuilt: '", dir, "' is not a directory");
         std::vector<std::string> paths;
         for (const auto &e : fs::directory_iterator(dir))
@@ -283,12 +307,14 @@ public:
             FAF_CHECK(fd >= 0, "convert --prebuilt: open '", p, "' failed: ", std::strerror(errno));
             fds_.push_back(fd);
             for (const TensorInfo &ti : files_.back()->tensors()) {
-                auto [it, fresh] = where_.emplace(ti.name, std::make_pair(files_.size() - 1, &ti));
-                FAF_CHECK(fresh, "convert --prebuilt: duplicate tensor '", ti.name, "'");
                 const size_t dot = ti.name.rfind('.');
                 FAF_CHECK(dot != std::string::npos, "convert --prebuilt: tensor '", ti.name,
                             "' missing .{q,scale,minv} suffix");
-                const std::string base = ti.name.substr(0, dot), role = ti.name.substr(dot + 1);
+                const std::string raw_base = ti.name.substr(0, dot), role = ti.name.substr(dot + 1);
+                const std::string base = remap_qwen35 ? remap_qwen35_prebuilt_base(raw_base) : raw_base;
+                const std::string key = base + "." + role;
+                auto [it, fresh] = where_.emplace(key, std::make_pair(files_.size() - 1, &ti));
+                FAF_CHECK(fresh, "convert --prebuilt: duplicate tensor '", key, "'");
                 FAF_CHECK(role == "q" || role == "scale" || role == "minv" || role == "su" || role == "sv",
                             "convert --prebuilt: unexpected role '", role, "' in '", ti.name, "'");
                 bases_.insert(base);
@@ -703,17 +729,25 @@ public:
         }
         if (full) {
             quant_single(P + "self_attn.o_proj.weight", "attn_o", unit);
-            for (const char *n : {"self_attn.q_norm.weight", "self_attn.k_norm.weight",
-                                  "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight"})
-                f32(P + n, unit);
+            f32(P + "self_attn.q_norm.weight", unit);
+            f32(P + "self_attn.k_norm.weight", unit);
+            if (arch_ != Arch::Qwen35Moe) {
+                f32(P + "self_attn.indexer.q_layernorm.weight", unit);
+                f32(P + "self_attn.indexer.k_layernorm.weight", unit);
+            }
         } else {
             quant_single(P + "linear_attn.out_proj.weight", "gdn_out", unit);
             for (const char *n : {"linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.conv1d.weight",
                                   "linear_attn.norm.weight"})
                 f32(P + n, unit);
         }
-        hc(P + "attn_hyper_connection.", true, unit);
-        hc(P + "mlp_hyper_connection.", true, unit);
+        if (arch_ == Arch::Qwen35Moe) {
+            f32(P + "input_layernorm.weight", unit);
+            f32(P + "post_attention_layernorm.weight", unit);
+        } else {
+            hc(P + "attn_hyper_connection.", true, unit);
+            hc(P + "mlp_hyper_connection.", true, unit);
+        }
         if (src_.has(P + "ple.key_proj.weight")) {
             merge({P + "ple.kv_proj", {P + "ple.key_proj.weight", P + "ple.value_proj.weight"}}, false, unit, "ple_kv");
             for (const char *n : {"ple.conv1d.weight", "ple.norm_conv.weight", "ple.norm_key.weight",
@@ -734,15 +768,17 @@ private:
     std::map<std::string, QFmt> layout_;
 };
 
-int64_t count_layers(const Source &src) {
+int64_t count_layers(const Source &src, Arch arch) {
     const std::string pre = "model.language_model.layers.";
     int64_t n = 0;
     for (const std::string &name : src.names())
         if (name.rfind(pre, 0) == 0) n = std::max<int64_t>(n, std::stoll(name.substr(pre.size())) + 1);
     FAF_CHECK(n >= 1, "convert: no decoder layers ('", pre, "N.') in the checkpoint");
+    const std::string marker =
+        arch == Arch::Qwen35Moe ? ".input_layernorm.weight" : ".attn_hyper_connection.hc_norm.weight";
     for (int64_t i = 0; i < n; ++i)
-        FAF_CHECK(src.has(pre + std::to_string(i) + ".attn_hyper_connection.hc_norm.weight"), "convert: layer ", i,
-                    " of ", n, " is missing (no attn_hyper_connection.hc_norm)");
+        FAF_CHECK(src.has(pre + std::to_string(i) + marker), "convert: layer ", i, " of ", n, " is missing (no ",
+                    marker, ")");
     return n;
 }
 
@@ -750,7 +786,8 @@ ConvertPlan make_plan(const Source &src, const ConvertOptions &opt, const detail
                       const PrebuiltStore *prebuilt = nullptr) {
     Planner p(src, parse_layout(opt.layout, spec.ht4_allows_experts), spec.arch,
               spec.use_prebuilt_in_plan ? prebuilt : nullptr);
-    p.plan.layers_total = count_layers(src);
+    const bool is_q35 = (spec.arch == Arch::Qwen35Moe);
+    p.plan.layers_total = count_layers(src, spec.arch);
     std::vector<int64_t> layers = opt.layers;
     if (layers.empty())
         for (int64_t i = 0; i < p.plan.layers_total; ++i) layers.push_back(i);
@@ -760,22 +797,28 @@ ConvertPlan make_plan(const Source &src, const ConvertOptions &opt, const detail
     const std::string lm = "model.language_model.";
     if (opt.globals) {
         p.embed(lm + "embed_tokens.weight", -1);
-        p.hc(lm + "hyper_connection_mixer.", false, -1);
+        if (is_q35)
+            p.f32(lm + "norm.weight", -1);
+        else
+            p.hc(lm + "hyper_connection_mixer.", false, -1);
         p.quant_single("lm_head.weight", "lm_head", -1);
     }
     for (int64_t l : layers) p.layer(lm + "layers." + std::to_string(l) + ".", l);
-    if (opt.mtp) {
+    if (opt.mtp && !is_q35) {
         for (const char *n : {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}) p.quant_single(n, "mtp_fc", -2);
         for (const char *n : {"mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight"}) p.f32(n, -2);
         p.hc("mtp.hyper_connection_mixer.", false, -2);
         p.layer("mtp.layers.0.", -2);
     }
-    for (const std::string &n : src.names())
-        if (n.rfind("model.visual.", 0) == 0)
-            p.plan.skipped.emplace_back(n, opt.vision ? "vision tower: not in this file (written to vision.faf)"
-                                                       : "vision tower: not loaded (text only)");
+    for (const std::string &n : src.names()) {
+        if (is_q35 ? is_qwen35_skipped_prefix(n) : (n.rfind("model.visual.", 0) == 0))
+            p.plan.skipped.emplace_back(n, opt.vision ? "modality tower: not in this file"
+                                                      : "modality tower: not loaded (text only)");
+        else if (is_q35 && n.rfind("mtp.", 0) == 0)
+            p.plan.skipped.emplace_back(n, "mtp: skipped for qwen35moe");
+    }
     // A full conversion accounts for every source tensor; anything unplanned is a spec gap, not a skip.
-    const bool full = opt.layers.empty() && opt.globals && opt.mtp;
+    const bool full = opt.layers.empty() && opt.globals && (is_q35 || opt.mtp);
     if (full) {
         std::set<std::string> skipped;
         for (const auto &s : p.plan.skipped) skipped.insert(s.first);
@@ -1204,10 +1247,11 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
     log("converter git %s, %d threads", opt.git.c_str(), threads);
 
     log("reading the checkpoint's headers from %s ...", opt.src_dir.c_str());
-    Source src(opt.src_dir);
+    const bool is_q35 = (spec.arch == Arch::Qwen35Moe);
+    Source src(opt.src_dir, is_q35);
     std::unique_ptr<PrebuiltStore> prebuilt;
     if (!opt.prebuilt_dir.empty()) {
-        prebuilt = std::make_unique<PrebuiltStore>(opt.prebuilt_dir);
+        prebuilt = std::make_unique<PrebuiltStore>(opt.prebuilt_dir, is_q35);
         log("  prebuilt override: %s (%zu quantized tensors, fingerprint %s)", opt.prebuilt_dir.c_str(),
             prebuilt->count(), prebuilt->fingerprint().c_str());
     }
@@ -1251,7 +1295,7 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
     if (skipped_bytes) log("  skipped in total: %s (not in this file)", fmt_bytes((double)skipped_bytes).c_str());
     for (const auto &[why, e] : skip_why)
         log("  skipped %4d source tensors (%s): %s", e.first, fmt_bytes((double)e.second).c_str(), why.c_str());
-    if (!opt.layers.empty() || !opt.globals || !opt.mtp)
+    if (!opt.layers.empty() || !opt.globals || (!is_q35 && !opt.mtp))
         log("  PARTIAL conversion (%s%s%s) - the file is marked complete=no and the full-coverage check is off",
             opt.layers.empty() ? "all layers" : "some layers", opt.globals ? "" : ", no globals",
             opt.mtp ? "" : ", no MTP");
@@ -1272,7 +1316,7 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
         layer_list.clear();
         for (int64_t l : opt.layers) layer_list += (layer_list.empty() ? "" : ",") + std::to_string(l);
     }
-    const bool complete = opt.layers.empty() && opt.globals && opt.mtp;
+    const bool complete = opt.layers.empty() && opt.globals && (is_q35 || opt.mtp);
     std::map<std::string, std::string> meta = {
         {"arch", spec.arch_name},
         {"layout", layout},
@@ -1283,7 +1327,7 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
         {"created", utc_now()},
         {"layers", layer_list},
         {"globals", opt.globals ? "yes" : "no"},
-        {"mtp", opt.mtp ? "yes" : "no"},
+        {"mtp", (!is_q35 && opt.mtp) ? "yes" : "no"},
         {"mtp_source", mtp_source.empty() ? "checkpoint" : mtp_source},
         {"calibration", prebuilt && !prebuilt->calib_meta().empty() ? prebuilt->calib_meta() : "none"},
         {"prebuilt_fingerprint", prebuilt ? prebuilt->fingerprint() : "none"},
@@ -1354,7 +1398,7 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
             using W = decltype(proto);
             const int64_t N = s.out.shape[0], K = s.out.shape[1], G = s.out.group_size;
             W q = empty_w<W>(N, K, G);
-            const bool use_prebuilt = prebuilt && prebuilt->has(s.out.name);
+            const bool use_prebuilt = prebuilt && prebuilt->has(s.out.name) && (!is_q35 || bits < 8);
             if (bits < 8) {
                 ++lt_q8_total;
                 if (use_prebuilt) {
@@ -1500,7 +1544,7 @@ ConvertResult convert_qwen4_impl(const ConvertOptions &opt, const ConvertArchSpe
         }
     }
 
-    if (prebuilt && complete) {
+    if (prebuilt && complete && !is_q35) {
         const auto unused = prebuilt->unconsumed();
         std::string list;
         for (size_t i = 0; i < unused.size() && i < 10; ++i) list += "\n  " + unused[i];

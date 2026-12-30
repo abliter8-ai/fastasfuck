@@ -361,7 +361,7 @@ __device__ inline float4 add4_f(float4 a, float4 b) {
 //     128 v_wmma_f32_16x16x16_f16 per 32-token chunk, 0 bank conflicts via ds_load_b128 (wmma_load_rows_a16_f16),
 //     and coalesced uint4 V prefetch overlapped with W, QS.
 //   - For FP32 activations (kF16 = false, unit tests): BF16 hi+lo on all operands.
-template <typename T, bool FusedNorm = false, bool PackF16 = false>
+template <typename T, bool FusedNorm = false, bool PackF16 = false, bool IsSiLU = false>
 __global__ void __launch_bounds__(kWgWaves * 32)
     delta_rule_wmma_kernel(const T *qkv, const float *beta, const float *g, const float *state_in, float *state_out,
                            T *out, DrParams p, std::conditional_t<FusedNorm, DrNormParams, int> np) {
@@ -828,7 +828,8 @@ __global__ void __launch_bounds__(kWgWaves * 32)
                     for (int i = 0; i < 4; ++i) {
                         const float nv = bf16_bits_to_f32(f32_to_bf16_bits(xv[i] * inv));
                         const float den = 1.0f + expf(-zv[i]);
-                        out16[i] = f32_to_bf16_bits((gn_v[i] * nv) * (1.0f / den));
+                        const float gv = IsSiLU ? (zv[i] / den) : (1.0f / den);
+                        out16[i] = f32_to_bf16_bits((gn_v[i] * nv) * gv);
                     }
                     const uint32_t o_lo = (uint32_t)out16[0] | ((uint32_t)out16[1] << 16);
                     const uint32_t o_hi = (uint32_t)out16[2] | ((uint32_t)out16[3] << 16);
@@ -1185,19 +1186,28 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
         dim3 grid((unsigned)s.Hv), block(kWgWaves * 32);
         // Single exact path (scaled FP16 hi+lo for BF16, BF16 hi+lo for FP32); shortcut modes retired.
         (void)precision;
+        const bool is_silu = fused_norm && norm.gate == GateAct::SiLU;
         if (act == Act::F32)
-            delta_rule_wmma_kernel<float, false, false><<<grid, block, 0, stream>>>(
+            delta_rule_wmma_kernel<float, false, false, false><<<grid, block, 0, stream>>>(
                 static_cast<const float *>(qkv), beta, g, state_in, state_out, static_cast<float *>(out), p, 0);
         else if (fused_norm && norm.out_packed_f16 != nullptr) {
             FAF_CHECK((s.T & 15) == 0 && norm.out_rpad == s.T && s.Hv * (D / 16) * s.T * 16 <= 0x7fffffffLL,
                       "delta_rule (PackF16): bad T=", s.T, " Hv=", s.Hv, " out_rpad=", norm.out_rpad);
-            delta_rule_wmma_kernel<uint16_t, true, true><<<grid, block, 0, stream>>>(
-                static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, norm.out_packed_f16, p, np);
-        } else if (fused_norm)
-            delta_rule_wmma_kernel<uint16_t, true, false><<<grid, block, 0, stream>>>(
-                static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, np);
-        else
-            delta_rule_wmma_kernel<uint16_t, false, false><<<grid, block, 0, stream>>>(
+            if (is_silu)
+                delta_rule_wmma_kernel<uint16_t, true, true, true><<<grid, block, 0, stream>>>(
+                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, norm.out_packed_f16, p, np);
+            else
+                delta_rule_wmma_kernel<uint16_t, true, true, false><<<grid, block, 0, stream>>>(
+                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, norm.out_packed_f16, p, np);
+        } else if (fused_norm) {
+            if (is_silu)
+                delta_rule_wmma_kernel<uint16_t, true, false, true><<<grid, block, 0, stream>>>(
+                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, np);
+            else
+                delta_rule_wmma_kernel<uint16_t, true, false, false><<<grid, block, 0, stream>>>(
+                    static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, np);
+        } else
+            delta_rule_wmma_kernel<uint16_t, false, false, false><<<grid, block, 0, stream>>>(
                 static_cast<const uint16_t *>(qkv), beta, g, state_in, state_out, static_cast<uint16_t *>(out), p, 0);
     } else {
         dim3 grid((unsigned)(s.Hv * (D / kDrCols))), block(kThreads);
@@ -1224,7 +1234,7 @@ struct FusedGdnParams {
     bool reset_conv, reset_rec;
 };
 
-template <bool WRITE_OUT>
+template <bool WRITE_OUT, bool IsSiLU = false>
 __device__ inline void gdn_decode_fused_body(const uint16_t *in_proj, const float *conv_w,
                                              const uint16_t *conv_state_in, uint16_t *conv_state_out,
                                              const float *A_log, const float *dt_bias, const float *rec_state_in,
@@ -1385,7 +1395,8 @@ __device__ inline void gdn_decode_fused_body(const uint16_t *in_proj, const floa
                 for (int i = 0; i < 4; ++i) {
                     const float n = bf16_bits_to_f32(f32_to_bf16_bits(xv[i] * inv));
                     const float den = 1.0f + expf(-zv[i]);
-                    out16[i] = f32_to_bf16_bits((ww[i] * n) * (1.0f / den));
+                    const float gv = IsSiLU ? (zv[i] / den) : (1.0f / den);
+                    out16[i] = f32_to_bf16_bits((ww[i] * n) * gv);
                 }
                 *reinterpret_cast<uint2 *>(gnorm_out + (t * p.Hv + h) * D + 4 * tid) =
                     make_uint2((uint32_t)out16[0] | ((uint32_t)out16[1] << 16),
@@ -1420,12 +1431,12 @@ struct FusedGdnBatchArgs {
     FusedGdnRun runs[kMaxFusedGdnBatch];
 };
 
-template <bool WRITE_OUT>
+template <bool WRITE_OUT, bool IsSiLU = false>
 __global__ void __launch_bounds__(kFusedThreads)
     gdn_decode_fused_batch_kernel(FusedGdnBatchArgs batch, const float *conv_w, const float *A_log,
                                   const float *dt_bias, const float *gdn_norm, FusedGdnParams p) {
     const FusedGdnRun &r = batch.runs[blockIdx.y];
-    gdn_decode_fused_body<WRITE_OUT>(
+    gdn_decode_fused_body<WRITE_OUT, IsSiLU>(
         static_cast<const uint16_t *>(r.in_proj), conv_w, static_cast<const uint16_t *>(r.conv_state_in),
         static_cast<uint16_t *>(r.conv_state_out), A_log, dt_bias, r.rec_state_in, r.rec_state_out, gdn_norm,
         static_cast<uint16_t *>(r.gnorm_out), r.T, r.reset_conv, r.reset_rec, p);
@@ -1436,15 +1447,15 @@ __global__ void __launch_bounds__(kFusedThreads)
 void gdn_decode_fused(const void *in_proj, const GdnFrontShape &s, int64_t z_col, const float *conv_w,
                       const void *conv_state_in, void *conv_state_out, bool reset_conv, const float *A_log,
                       const float *dt_bias, const float *rec_state_in, float *rec_state_out, bool reset_rec,
-                      const float *gdn_norm, float eps, void *gnorm_out, Act act, hipStream_t stream) {
+                      const float *gdn_norm, float eps, void *gnorm_out, Act act, hipStream_t stream, GateAct gate) {
     const FusedGdnRun run{in_proj, conv_state_in, conv_state_out, rec_state_in, rec_state_out,
                           gnorm_out, s.T, reset_conv, reset_rec};
-    gdn_decode_fused_batch(&run, 1, s, z_col, conv_w, A_log, dt_bias, gdn_norm, eps, act, stream);
+    gdn_decode_fused_batch(&run, 1, s, z_col, conv_w, A_log, dt_bias, gdn_norm, eps, act, stream, gate);
 }
 
 void gdn_decode_fused_batch(const FusedGdnRun *runs, int n_runs, const GdnFrontShape &s, int64_t z_col,
                             const float *conv_w, const float *A_log, const float *dt_bias, const float *gdn_norm,
-                            float eps, Act act, hipStream_t stream) {
+                            float eps, Act act, hipStream_t stream, GateAct gate) {
     FAF_CHECK(n_runs >= 1 && n_runs <= kMaxFusedGdnBatch, "gdn_decode_fused_batch: n_runs = ", n_runs,
                 ", expected 1..", kMaxFusedGdnBatch);
     FAF_CHECK(act == Act::BF16, "gdn_decode_fused_batch: only BF16 supported");
@@ -1465,10 +1476,13 @@ void gdn_decode_fused_batch(const FusedGdnRun *runs, int n_runs, const GdnFrontS
     const int64_t C = s.channels();
     const FusedGdnParams p{0, s.Hk, s.Hv, C, s.in_ts, z_col, s.b_col, s.a_col, eps, false, false};
     dim3 grid((unsigned)s.Hv, (unsigned)n_runs), block(kFusedThreads);
-    if (write_out) {
-        gdn_decode_fused_batch_kernel<true><<<grid, block, 0, stream>>>(args, conv_w, A_log, dt_bias, gdn_norm, p);
+    FAF_CHECK(gate == GateAct::Sigmoid || gate == GateAct::SiLU, "gdn_decode_fused_batch: unknown gate ", (int)gate);
+    if (write_out && gate == GateAct::SiLU) {
+        gdn_decode_fused_batch_kernel<true, true><<<grid, block, 0, stream>>>(args, conv_w, A_log, dt_bias, gdn_norm, p);
+    } else if (write_out) {
+        gdn_decode_fused_batch_kernel<true, false><<<grid, block, 0, stream>>>(args, conv_w, A_log, dt_bias, gdn_norm, p);
     } else {
-        gdn_decode_fused_batch_kernel<false><<<grid, block, 0, stream>>>(args, conv_w, A_log, dt_bias, gdn_norm, p);
+        gdn_decode_fused_batch_kernel<false, false><<<grid, block, 0, stream>>>(args, conv_w, A_log, dt_bias, gdn_norm, p);
     }
     FAF_HIP_CHECK_LAUNCH("gdn_decode_fused_batch BF16 runs=", n_runs, " Hk=", s.Hk, " Hv=", s.Hv);
 }

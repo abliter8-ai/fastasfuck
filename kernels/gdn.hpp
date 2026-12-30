@@ -32,6 +32,7 @@
 // are FP32 on the device (A_log is FP32 in the checkpoint; the others are
 // BF16 values, exact in FP32).
 
+#include "kernels/norm.hpp"
 #include "kernels/types.hpp"
 
 #include "common/hip_runtime.hpp"
@@ -115,6 +116,7 @@ struct DeltaRuleNorm {
     float eps = 0.0f;
     uint16_t *out_packed_f16 = nullptr;  // optional [Hv*128/16][out_rpad][16] F16 packed output (skips BF16 out write)
     int64_t out_rpad = 0;
+    GateAct gate = GateAct::Sigmoid;
 };
 
 // Buffers must not overlap, except state_in == state_out.
@@ -129,7 +131,7 @@ void delta_rule(const void *qkv, const float *beta, const float *g, const DeltaR
 void gdn_decode_fused(const void *in_proj, const GdnFrontShape &s, int64_t z_col, const float *conv_w,
                       const void *conv_state_in, void *conv_state_out, bool reset_conv, const float *A_log,
                       const float *dt_bias, const float *rec_state_in, float *rec_state_out, bool reset_rec,
-                      const float *gdn_norm, float eps, void *gnorm_out, Act act, hipStream_t stream);
+                      const float *gdn_norm, float eps, void *gnorm_out, Act act, hipStream_t stream, GateAct gate = GateAct::Sigmoid);
 
 constexpr int kMaxFusedGdnBatch = 16;
 
@@ -148,6 +150,6 @@ struct FusedGdnRun {
 // Batched fused decode/verify GDN across up to kMaxFusedGdnBatch sequences in one launch (s.T unused; per-run T in 1..8).
 void gdn_decode_fused_batch(const FusedGdnRun *runs, int n_runs, const GdnFrontShape &s, int64_t z_col,
                             const float *conv_w, const float *A_log, const float *dt_bias, const float *gdn_norm,
-                            float eps, Act act, hipStream_t stream);
+                            float eps, Act act, hipStream_t stream, GateAct gate = GateAct::Sigmoid);
 
 }  // namespace faf::kernels

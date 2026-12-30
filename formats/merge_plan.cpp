@@ -10,7 +10,7 @@ namespace faf {
 
 std::vector<MergeGroup> merge_plan(Arch arch, const std::string &p, LayerKind kind) {
     FAF_CHECK(!p.empty() && p.back() == '.', "merge_plan: layer prefix '", p, "' must end with '.'");
-    FAF_CHECK(arch == Arch::Qwen4Exp || arch == Arch::Qwen4Moe, "merge_plan: unknown arch ", (int)arch);
+    FAF_CHECK(arch == Arch::Qwen4Exp || arch == Arch::Qwen4Moe || arch == Arch::Qwen35Moe, "merge_plan: unknown arch ", (int)arch);
     FAF_CHECK(kind == LayerKind::LinearAttention || kind == LayerKind::FullAttention, "merge_plan: unknown layer kind ",
                 (int)kind);
     std::vector<MergeGroup> g;

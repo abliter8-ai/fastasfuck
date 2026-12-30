@@ -213,7 +213,7 @@ faf_hip_sources(faf_kernels kernels/norm.hip kernels/embedding.hip kernels/linea
     kernels/hc_wmma.hip
     kernels/hc_wmma_q4_down.hip kernels/hc_wmma_q4_up.hip kernels/hc_wmma_q8_down.hip kernels/hc_wmma_q8_up.hip
     kernels/hc.hip kernels/ple.hip kernels/qsa_indexer.hip
-    kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/lora_linear.hip kernels/draft2s.hip kernels/rabitq_head.hip kernels/vision.hip kernels/hift.hip kernels/kv8.hip
+    kernels/mtp_pick.hip kernels/logits_topk.hip kernels/logits_bias.hip kernels/logits_lora.hip kernels/lora_linear.hip kernels/draft2s.hip kernels/rabitq_head.hip kernels/vision.hip kernels/hift.hip kernels/flow.hip kernels/kv8.hip
     kernels/fwht.hip kernels/linear_ht4.hip kernels/moe_ht4.hip kernels/moe_ht3.hip
     kernels/moe_mxfp4.hip kernels/wide_residual.hip kernels/dsa_indexer.hip kernels/attention_mqa.hip
     kernels/attention_mqa_tiled.hip
@@ -243,7 +243,7 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(faf_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/qwen35moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp runtime/minicpm_vision.cpp runtime/minicpm_audio.cpp runtime/minicpm_tts.cpp runtime/minicpm_hift.cpp
+add_library(faf_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/qwen35moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp runtime/minicpm_vision.cpp runtime/minicpm_audio.cpp runtime/minicpm_tts.cpp runtime/minicpm_hift.cpp runtime/minicpm_flow.cpp
     runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(faf_model PUBLIC faf_kernels faf_formats faf_runtime)
@@ -435,6 +435,7 @@ faf_add_exe(test_minicpm_vision_parity faf_model faf_kernels faf_formats faf_run
 faf_add_exe(test_minicpm_audio_parity faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_minicpm_tts_parity faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_minicpm_hift_parity faf_model faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_minicpm_flow_parity faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_eviction faf_serve)
 faf_add_exe(test_share_prefill faf_serve)

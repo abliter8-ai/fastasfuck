@@ -110,4 +110,24 @@ void minicpm_mean4(const void *in, void *out, int64_t num_win, int64_t d, Act ac
 void minicpm_window4_attn(const void *qkv, void *out, int64_t num_win, int64_t heads, int64_t hd,
                           Act act, hipStream_t stream);
 
+
+// MiniCPM-o 5.5 Whisper streaming audio tower helpers (zero-spill, BF16/F32):
+// Conv1d k=3 pad=1 unfold for WMMA: channel_first=true reads [C_in, T_in], false reads [T_in, C_in];
+// writes [T_out, C_in * 3] where T_out = (T_in + stride - 1) / stride.
+void minicpm_conv1d_k3_unfold(const uint16_t *in, uint16_t *out, int64_t c_in, int64_t t_in,
+                              int64_t stride, bool channel_first, hipStream_t stream);
+
+// Append K/V from qkv [t_new, 3*d] into k_cache/v_cache at [past_len..past_len+t_new), then compute
+// bidirectional attention of Q [t_new] against K/V [0..past_len+t_new). Zero LDS, online softmax.
+void minicpm_whisper_kv_attn(const void *qkv, void *k_cache, void *v_cache, void *out,
+                             int64_t t_new, int64_t past_len, int64_t heads, int64_t hd,
+                             Act act, hipStream_t stream);
+
+// In-place ReLU for audio_projection_layer.
+void minicpm_relu(void *x, int64_t n, Act act, hipStream_t stream);
+
+// Temporal AvgPool1d with kernel_size == stride == step: [t_in, d] -> [t_in / step, d].
+void minicpm_avg_pool1d(const void *in, void *out, int64_t t_in, int64_t d, int64_t step,
+                        Act act, hipStream_t stream);
+
 }  // namespace faf::kernels

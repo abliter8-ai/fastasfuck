@@ -440,9 +440,10 @@ void Qwen35MoeSession::ensure_seq_pages(Qwen35MoeSeqState &sq, int64_t end) {
 }
 
 void Qwen35MoeSession::forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vector<int32_t> &ids, int64_t n_logits,
-                                          bool copy_logits_src, int64_t src_row_offset, bool emit_stage_probe) {
+                                          bool copy_logits_src, int64_t src_row_offset, bool emit_stage_probe,
+                                          const uint16_t *ext_embeds_bf16, int64_t ext_T) {
     const Qwen35MoeDims &D = m_.dims();
-    const int64_t T = (int64_t)ids.size();
+    const int64_t T = ext_embeds_bf16 ? ext_T : (int64_t)ids.size();
     FAF_CHECK(T >= 1 && T <= max_tokens_, "Qwen35MoeSession: bad T=", T, " max_tokens=", max_tokens_);
     FAF_CHECK(n_logits >= 0 && n_logits <= T, "Qwen35MoeSession: bad n_logits=", n_logits);
     const int64_t pos0 = sq.pos;
@@ -478,13 +479,19 @@ void Qwen35MoeSession::forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vect
         }
     };
 
-    FAF_HIP_CHECK(hipMemcpyAsync(ids_.get(), ids.data(), (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, stream_),
-                  "q35 ids h2d");
-    kernels::reset_embedding_error(emb_err_.get(), stream_);
-    if (m_.is_embed_q8())
-        kernels::embedding_lookup(ids_.get(), T, m_.embed_q8(), x_.get(), act, emb_err_.get(), stream_);
-    else
-        kernels::embedding_lookup(ids_.get(), T, m_.embed(), D.vocab, D.d, x_.get(), act, emb_err_.get(), stream_);
+    if (ext_embeds_bf16 != nullptr) {
+        FAF_CHECK(act == Act::BF16, "Qwen35MoeSession: external embeddings require BF16 activation path");
+        FAF_HIP_CHECK(hipMemcpyAsync(x_.get(), ext_embeds_bf16, (size_t)(T * D.d) * 2, hipMemcpyHostToDevice, stream_),
+                      "q35 ext_embeds h2d");
+    } else {
+        FAF_HIP_CHECK(hipMemcpyAsync(ids_.get(), ids.data(), (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, stream_),
+                      "q35 ids h2d");
+        kernels::reset_embedding_error(emb_err_.get(), stream_);
+        if (m_.is_embed_q8())
+            kernels::embedding_lookup(ids_.get(), T, m_.embed_q8(), x_.get(), act, emb_err_.get(), stream_);
+        else
+            kernels::embedding_lookup(ids_.get(), T, m_.embed(), D.vocab, D.d, x_.get(), act, emb_err_.get(), stream_);
+    }
     show("llm.embed_out", x_.get(), D.d, pt);
 
     const float attn_scale = 1.0f / std::sqrt((float)D.hd);
@@ -798,11 +805,241 @@ int64_t Qwen35MoeSession::verify_rows(int seq) const { return seqs_[(size_t)seq]
 
 std::vector<float> Qwen35MoeSession::forward_batch(std::vector<BatchRun> &runs, const ImageInput * /*image*/) {
     try {
+        int64_t total_T = 0;
         int64_t total_logits = 0;
         for (const auto &r : runs) {
             FAF_CHECK(r.seq >= 0 && r.seq < n_slots(), "Qwen35MoeSession::forward_batch: bad seq ", r.seq);
-            forward_seq_hidden(*seqs_[(size_t)r.seq], r.ids, r.n_logits, r.n_logits > 0, total_logits, false);
-            total_logits += r.n_logits;
+            total_T += (int64_t)r.ids.size();
+        }
+        if (runs.size() == 1 || total_T > max_tokens_) {
+            for (const auto &r : runs) {
+                forward_seq_hidden(*seqs_[(size_t)r.seq], r.ids, r.n_logits, r.n_logits > 0, total_logits, false);
+                total_logits += r.n_logits;
+            }
+        } else {
+            // True batched M=total_T forward: all stateless dense/MoE weights read ONCE across all runs!
+            const Qwen35MoeDims &D = m_.dims();
+            const Act act = m_.act();
+            const size_t e = act_bytes(act);
+            const bool wmma = (prefill_math_ == PrefillMath::WmmaBf16 && act == Act::BF16);
+            const bool q8 = (kv_format_ == KvFormat::Q8);
+            const bool sep = m_.shared_separate();
+            const int64_t A = D.top_k + (sep ? 0 : 1);
+            const int64_t Estack = D.experts + (sep ? 0 : 1);
+            const int64_t W = D.hkv * D.hd;
+            const int64_t page_stride = (int64_t)kv_pool_->page_bytes();
+            const float attn_scale = 1.0f / std::sqrt((float)D.hd);
+
+            std::vector<int32_t> flat_ids;
+            flat_ids.reserve((size_t)total_T);
+            std::vector<int64_t> offsets(runs.size()), pos0s(runs.size());
+            int64_t cur_off = 0;
+            for (size_t k = 0; k < runs.size(); ++k) {
+                auto &sq = *seqs_[(size_t)runs[k].seq];
+                offsets[k] = cur_off;
+                pos0s[k] = sq.pos;
+                ensure_seq_pages(sq, sq.pos + (int64_t)runs[k].ids.size());
+                flat_ids.insert(flat_ids.end(), runs[k].ids.begin(), runs[k].ids.end());
+                cur_off += (int64_t)runs[k].ids.size();
+            }
+
+            auto lin = [&](const void *in, const QWeightView &w, void *out, int64_t M, Act out_act) {
+                if (wmma && M >= kWmmaMinTokens) {
+                    if (x_packed_.get() && expand_ws_.get() && M >= 512)
+                        kernels::linear_qw_wmma_packed(in, x_packed_.get(), w, out, M, act, out_act, stream_,
+                                                       expand_ws_.get(), expand_ws_bytes_);
+                    else
+                        kernels::linear_qw_wmma(in, w, out, M, act, out_act, stream_);
+                } else {
+                    kernels::linear_qw(in, w, out, M, act, out_act, stream_);
+                }
+            };
+
+            FAF_HIP_CHECK(hipMemcpyAsync(ids_.get(), flat_ids.data(), (size_t)total_T * sizeof(int32_t),
+                                         hipMemcpyHostToDevice, stream_),
+                          "q35 batch ids h2d");
+            kernels::reset_embedding_error(emb_err_.get(), stream_);
+            if (m_.is_embed_q8())
+                kernels::embedding_lookup(ids_.get(), total_T, m_.embed_q8(), x_.get(), act, emb_err_.get(), stream_);
+            else
+                kernels::embedding_lookup(ids_.get(), total_T, m_.embed(), D.vocab, D.d, x_.get(), act, emb_err_.get(),
+                                          stream_);
+
+            for (int64_t i = 0; i < D.layers; ++i) {
+                const Qwen35MoeModel::Layer &l = m_.layer(i);
+                kernels::rmsnorm_zc(x_.get(), l.input_layernorm, u_.get(), total_T, D.d, D.eps, act, stream_);
+
+                if (!l.is_attention) {
+                    lin(u_.get(), l.in_proj, proj_.get(), total_T, act);
+                    for (size_t k = 0; k < runs.size(); ++k) {
+                        auto &sq = *seqs_[(size_t)runs[k].seq];
+                        const int64_t Tk = (int64_t)runs[k].ids.size();
+                        const int64_t off = offsets[k];
+                        const bool fresh = (pos0s[k] == 0);
+                        const uint8_t *p_in = proj_.get() + (size_t)(off * D.gstride) * e;
+                        uint8_t *g_out = gnorm_.get() + (size_t)(off * D.gv * kHD) * e;
+                        const kernels::GdnFrontShape gs{Tk, D.gk, kHD, D.gv, kHD, D.gstride, D.conv_c + D.gz,
+                                                        D.conv_c + D.gz + D.gv};
+                        const kernels::DeltaRuleShape ds{Tk, D.gk, D.gv, D.conv_c};
+                        if (act == Act::BF16 && Tk <= 16 && (!wmma || Tk < kWmmaMinTokens)) {
+                            kernels::gdn_decode_fused(p_in, gs, D.conv_c, l.conv_w, sq.conv_state[(size_t)i].get(),
+                                                      sq.conv_spare[(size_t)i].get(), fresh, l.A_log, l.dt_bias,
+                                                      sq.rec_state[(size_t)i].get(), sq.rec_spare[(size_t)i].get(),
+                                                      fresh, l.gdn_norm, D.eps, g_out, act, stream_, m_.gate_act());
+                            std::swap(sq.conv_state[(size_t)i], sq.conv_spare[(size_t)i]);
+                            std::swap(sq.rec_state[(size_t)i], sq.rec_spare[(size_t)i]);
+                        } else {
+                            kernels::gdn_front(p_in, gs, l.conv_w, sq.conv_state[(size_t)i].get(),
+                                               sq.conv_state[(size_t)i].get(), fresh, l.A_log, l.dt_bias, qkv_.get(),
+                                               beta_.get(), g_.get(), act, stream_);
+                            if (act == Act::BF16 && wmma && Tk >= kWmmaMinTokens) {
+                                kernels::DeltaRuleNorm dn{p_in + (size_t)D.conv_c * e, D.gstride, l.gdn_norm, D.eps,
+                                                          m_.gate_act()};
+                                kernels::delta_rule(qkv_.get(), beta_.get(), g_.get(), ds,
+                                                    sq.rec_state[(size_t)i].get(), sq.rec_state[(size_t)i].get(), fresh,
+                                                    g_out, act, stream_, kernels::DeltaRulePath::ChunkedWmma,
+                                                    precision_.gdn, dn);
+                            } else {
+                                kernels::delta_rule(qkv_.get(), beta_.get(), g_.get(), ds,
+                                                    sq.rec_state[(size_t)i].get(), sq.rec_state[(size_t)i].get(), fresh,
+                                                    core_.get(), act, stream_, kernels::DeltaRulePath::Auto,
+                                                    precision_.gdn);
+                                kernels::rmsnorm_gated(core_.get(), p_in + (size_t)D.conv_c * e, l.gdn_norm, g_out,
+                                                       Tk * D.gv, kHD, D.eps, m_.gate_act(), act, stream_, D.gv,
+                                                       D.gstride);
+                            }
+                        }
+                    }
+                    lin(gnorm_.get(), l.out_proj, y_.get(), total_T, act);
+                } else {
+                    const int ai = attn_idx_[(size_t)i];
+                    lin(u_.get(), l.qkv, proj_.get(), total_T, act);
+                    for (size_t k = 0; k < runs.size(); ++k) {
+                        auto &sq = *seqs_[(size_t)runs[k].seq];
+                        const int64_t Tk = (int64_t)runs[k].ids.size();
+                        const int64_t off = offsets[k];
+                        const int64_t pos0 = pos0s[k];
+                        uint8_t *p_row = proj_.get() + (size_t)(off * D.astride) * e;
+                        const uint8_t *k_in = p_row + (size_t)(D.hq * 2 * D.hd) * e;
+                        const uint8_t *v_in = k_in + (size_t)W * e;
+                        uint8_t *c_out = core_.get() + (size_t)(off * D.hq * D.hd) * e;
+                        if (q8) {
+                            uint8_t *k_new = kv_new_.get();
+                            uint8_t *v_new = k_new + (size_t)W * e;
+                            kernels::NormRopeJob jobs[3];
+                            jobs[0] = {p_row, D.astride, 2 * D.hd, p_row, D.astride, 2 * D.hd, D.hq, D.hd, l.q_norm};
+                            jobs[1] = {k_in, D.astride, D.hd, k_new, 2 * W, D.hd, D.hkv, D.hd, l.k_norm};
+                            jobs[2] = {v_in, D.astride, D.hd, v_new, 2 * W, D.hd, D.hkv, D.hd, nullptr};
+                            kernels::qk_norm_rope_jobs(jobs, 3, Tk, D.eps, D.rot, pos0, m_.inv_freq(), act, stream_,
+                                                       m_.rope_scale());
+                            const int tc = sq.tail_cur;
+                            const int tn = 1 - tc;
+                            const uint8_t *tail_in =
+                                (pos0 % kernels::kKv8Group) ? sq.kv8_tail[tc][(size_t)i].get() : nullptr;
+                            kernels::kv8_commit(k_new, v_new, 2 * W, Tk, pos0, tail_in, sq.kv8_tail[tn][(size_t)i].get(),
+                                                kv_pool_->attn_kv_base(ai), kKvPageSize, W, act, kv8_err_.get(),
+                                                stream_, sq.d_block_table.get(), page_stride);
+                            const kernels::Kv8View kv{kv_pool_->attn_kv_base(ai),
+                                                      kKvPageSize,
+                                                      W,
+                                                      tail_in,
+                                                      k_new,
+                                                      v_new,
+                                                      2 * W,
+                                                      pos0,
+                                                      nullptr,
+                                                      nullptr,
+                                                      0,
+                                                      sq.d_block_table.get(),
+                                                      page_stride};
+                            const kernels::AttentionShape as{Tk, pos0, D.hq, D.hkv, D.hd, D.astride, 2 * D.hd};
+                            if (wmma && Tk >= kWmmaAttnMinTokens)
+                                kernels::attention_wmma(p_row, p_row + (size_t)D.hd * e, kv, as, attn_scale, c_out,
+                                                            attn_ws_.get(), attn_ws_bytes_, act, stream_,
+                                                            precision_.attention);
+                            else
+                                kernels::attention(p_row, p_row + (size_t)D.hd * e, kv, as, attn_scale, c_out,
+                                                       attn_ws_.get(), attn_ws_bytes_, act, stream_);
+                        } else {
+                            uint8_t *k_base = kv_pool_->attn_k_base(ai);
+                            uint8_t *v_base = kv_pool_->attn_v_base(ai);
+                            kernels::NormRopeJob jobs[3];
+                            jobs[0] = {p_row, D.astride, 2 * D.hd, p_row, D.astride, 2 * D.hd, D.hq, D.hd, l.q_norm};
+                            jobs[1] = {k_in, D.astride, D.hd, k_base, W, D.hd, D.hkv, D.hd, l.k_norm,
+                                       sq.d_block_table.get(), page_stride, pos0};
+                            jobs[2] = {v_in, D.astride, D.hd, v_base, W, D.hd, D.hkv, D.hd, nullptr,
+                                       sq.d_block_table.get(), page_stride, pos0};
+                            kernels::qk_norm_rope_jobs(jobs, 3, Tk, D.eps, D.rot, pos0, m_.inv_freq(), act, stream_,
+                                                       m_.rope_scale());
+                            const kernels::AttentionShape as{Tk, pos0, D.hq, D.hkv, D.hd, D.astride, 2 * D.hd};
+                            if (wmma && Tk >= kWmmaAttnMinTokens)
+                                kernels::attention_wmma(p_row, p_row + (size_t)D.hd * e, k_base, v_base, kKvPageSize,
+                                                        as, attn_scale, c_out, attn_ws_.get(), attn_ws_bytes_, act,
+                                                        stream_, precision_.attention, sq.d_block_table.get(),
+                                                        page_stride);
+                            else
+                                kernels::attention(p_row, p_row + (size_t)D.hd * e, k_base, v_base, kKvPageSize, as,
+                                                   attn_scale, c_out, attn_ws_.get(), attn_ws_bytes_, act, stream_,
+                                                   sq.d_block_table.get(), page_stride);
+                        }
+                    }
+                    lin(core_.get(), l.o_proj, y_.get(), total_T, act);
+                }
+
+                kernels::residual_add(x_.get(), y_.get(), total_T * D.d, act, stream_);
+                kernels::rmsnorm_zc(x_.get(), l.post_attention_layernorm, u_.get(), total_T, D.d, D.eps, act, stream_);
+                if (wmma && total_T >= kWmmaMinTokens)
+                    kernels::linear_bf16w_wmma(u_.get(), l.router, router_logits_.get(), total_T, D.experts + 1, D.d,
+                                               act, Act::F32, stream_);
+                else
+                    kernels::linear_bf16w(u_.get(), l.router, router_logits_.get(), total_T, D.experts + 1, D.d, act,
+                                          Act::F32, stream_);
+                kernels::moe_router(router_logits_.get(), D.experts + 1, total_T, D.experts, D.top_k,
+                                    sep ? nullptr : router_logits_.get() + D.experts, D.experts + 1,
+                                    (int32_t)D.experts, route_ids_.get(), route_coef_.get(), Act::F32,
+                                    router_err_.get(), stream_);
+                if (wmma && total_T >= kGroupedMinTokens) {
+                    kernels::moe_group_routes(route_ids_.get(), total_T, A, Estack, moe_ws_.get(), moe_ws_bytes_,
+                                              expert_err_.get(), stream_);
+                    kernels::linear_qw_experts_gather_grouped(u_.get(), l.gate_up, Estack, moe_ws_.get(), moe_ws_bytes_,
+                                                              total_T, A, gu_.get(), act, kernels::MoeMath::WmmaBf16,
+                                                              stream_);
+                    kernels::swiglu(gu_.get(), hh_.get(), total_T * A, D.inter, act, stream_);
+                    kernels::linear_qw_experts_combine_grouped(hh_.get(), l.down, Estack, route_ids_.get(),
+                                                               route_coef_.get(), moe_ws_.get(), moe_ws_bytes_,
+                                                               group_partial_.get(), total_T, A, y_.get(), act,
+                                                               kernels::MoeMath::WmmaBf16, stream_);
+                } else {
+                    kernels::linear_qw_experts_gather_swiglu(u_.get(), l.gate_up, Estack, route_ids_.get(), total_T, A,
+                                                             hh_.get(), act, expert_err_.get(), stream_);
+                    kernels::linear_qw_experts_combine(hh_.get(), l.down, Estack, route_ids_.get(), route_coef_.get(),
+                                                       total_T, A, y_.get(), act, expert_err_.get(), stream_);
+                }
+                if (sep) {
+                    lin(u_.get(), l.shared_gate_up, gu_.get(), total_T, act);
+                    kernels::swiglu(gu_.get(), sh_hh_.get(), total_T, D.inter, act, stream_);
+                    lin(sh_hh_.get(), l.shared_down, sh_y_.get(), total_T, act);
+                    kernels::moe_shared_add(y_.get(), sh_y_.get(), router_logits_.get() + D.experts, D.experts + 1,
+                                            total_T, D.d, (uint32_t)D.experts, act, router_err_.get(), stream_);
+                }
+                kernels::residual_add(x_.get(), y_.get(), total_T * D.d, act, stream_);
+            }
+
+            kernels::rmsnorm_zc(x_.get(), m_.final_norm(), u_.get(), total_T, D.d, D.eps, act, stream_);
+            for (size_t k = 0; k < runs.size(); ++k) {
+                auto &sq = *seqs_[(size_t)runs[k].seq];
+                const int64_t Tk = (int64_t)runs[k].ids.size();
+                if (runs[k].n_logits > 0) {
+                    const uint8_t *src = u_.get() + (size_t)((offsets[k] + Tk - runs[k].n_logits) * D.d) * e;
+                    uint8_t *dst = last_logits_src_.get() + (size_t)(total_logits * D.d) * e;
+                    FAF_HIP_CHECK(hipMemcpyAsync(dst, src, (size_t)(runs[k].n_logits * D.d) * e,
+                                                 hipMemcpyDeviceToDevice, stream_),
+                                  "q35 batch logits src copy");
+                    total_logits += runs[k].n_logits;
+                }
+                sq.pos += Tk;
+                if (q8) sq.tail_cur = 1 - sq.tail_cur;
+            }
         }
         last_logits_rows_ = total_logits;
         std::vector<float> out;
@@ -888,6 +1125,28 @@ std::vector<uint16_t> Qwen35MoeSession::capture_calibration_hidden_states(const 
     }
     reset(0);
     return out;
+}
+
+void Qwen35MoeSession::forward_embeds_hidden(int seq, const uint16_t *embeds_bf16, int64_t T,
+                                             uint16_t *out_hidden_bf16, bool last_only) {
+    FAF_CHECK(seq >= 0 && seq < n_slots(), "Qwen35MoeSession::forward_embeds_hidden: bad seq ", seq);
+    FAF_CHECK(embeds_bf16 != nullptr && out_hidden_bf16 != nullptr && T >= 1, "bad args");
+    const int64_t d = m_.dims().d;
+    std::vector<int32_t> empty_ids;
+    for (int64_t off = 0; off < T; off += max_tokens_) {
+        const int64_t take = std::min(max_tokens_, T - off);
+        const bool is_last_chunk = (off + take >= T);
+        const int64_t n_log = last_only ? (is_last_chunk ? 1 : 0) : take;
+        forward_seq_hidden(*seqs_[(size_t)seq], empty_ids, n_log, n_log > 0, 0, false,
+                           embeds_bf16 + (size_t)(off * d), take);
+        if (n_log > 0) {
+            uint16_t *dst = last_only ? out_hidden_bf16 : (out_hidden_bf16 + (size_t)(off * d));
+            FAF_HIP_CHECK(hipMemcpyAsync(dst, last_logits_src_.get(), (size_t)(n_log * d) * 2,
+                                         hipMemcpyDeviceToHost, stream_),
+                          "q35 ext_hidden d2h");
+        }
+    }
+    FAF_HIP_CHECK(hipStreamSynchronize(stream_), "q35 ext_hidden sync");
 }
 
 // ---------------------------------------------------------------- Snapshots & serialization

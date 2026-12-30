@@ -320,6 +320,7 @@ public:
     std::vector<float> last_full_logits_slice(int64_t at, int64_t rows);
     std::vector<float> last_full_logits_indices(const std::vector<int64_t> &indices);
     std::vector<uint16_t> capture_calibration_hidden_states(const std::vector<int32_t> &ids, int mtp_steps = 0);
+    void forward_embeds_hidden(int seq, const uint16_t *embeds_bf16, int64_t T, uint16_t *out_hidden_bf16, bool last_only = false);
 
     // Snapshots & state serialization
     Qwen35MoeSnapshot make_snapshot(int64_t capacity) const;
@@ -347,7 +348,8 @@ public:
 
 private:
     void forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vector<int32_t> &ids, int64_t n_logits,
-                            bool copy_logits_src, int64_t src_row_offset, bool emit_stage_probe);
+                            bool copy_logits_src, int64_t src_row_offset, bool emit_stage_probe,
+                            const uint16_t *ext_embeds_bf16 = nullptr, int64_t ext_T = 0);
     void run_lm_head(const uint8_t *src, int64_t rows, bool compute_cands, std::vector<float> &out_logits);
     void ensure_seq_pages(Qwen35MoeSeqState &sq, int64_t end);
     void clear_pending_cands();

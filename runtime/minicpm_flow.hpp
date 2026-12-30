@@ -52,6 +52,26 @@ struct MiniCpmFlowState {
     }
 };
 
+
+struct MiniCpmFlowSnapshot {
+    uint64_t key_hash = 0;
+    int64_t enc1_past = 0;
+    int64_t enc2_past = 0;
+    int64_t dit_past = 0;
+    bool enc_has_cache = false;
+    bool dit_has_cache = false;
+
+    DeviceBuffer<float> spk_proj;
+    DeviceBuffer<float> enc_cnn1, enc_cnn2;
+    std::array<DeviceBuffer<float>, 6> enc1_k, enc1_v;
+    std::array<DeviceBuffer<float>, 4> enc2_k, enc2_v;
+    std::vector<DeviceBuffer<float>> dit_cnn1, dit_cnn2;
+    std::vector<DeviceBuffer<float>> dit_k, dit_v;
+
+    void save(uint64_t hash, const MiniCpmFlowState &st, hipStream_t stream);
+    void restore(MiniCpmFlowState &st, hipStream_t stream) const;
+};
+
 class MiniCpmFlowModel {
 public:
     explicit MiniCpmFlowModel(const std::string &folded_safetensors_path);

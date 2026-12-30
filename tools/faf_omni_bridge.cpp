@@ -65,6 +65,9 @@ int main(int argc, char **argv) {
 
     std::unique_ptr<faf::MiniCpmFlowModel> flow;
     faf::MiniCpmFlowState flow_st;
+    faf::MiniCpmFlowSnapshot flow_snap;
+    faf::DeviceBuffer<uint16_t> tts_in_dev;
+    std::mt19937 tts_rng(std::random_device{}());
     if (!flow_path.empty()) flow = std::make_unique<faf::MiniCpmFlowModel>(flow_path);
 
     std::unique_ptr<faf::MiniCpmHiftVocoder> hift;
@@ -306,6 +309,109 @@ int main(int argc, char **argv) {
         res.set_content(std::move(out), "application/octet-stream");
     });
 
+
+    svr.Post("/v1/omni/tts_generate_chunk", [&](const httplib::Request &req, httplib::Response &res) {
+        if (!tts) {
+            res.status = 503;
+            res.set_content("{\"error\":\"native tts model not loaded\"}", "application/json");
+            return;
+        }
+        const int64_t H = tts->dims().hidden;
+        const int64_t V = tts->dims().vocab_code;
+        const size_t row_bytes = (size_t)H * 2;
+        if (req.body.empty() || (req.body.size() % row_bytes) != 0) {
+            res.status = 400;
+            res.set_content("{\"error\":\"body must be non-empty BF16 [T, 768]\"}", "application/json");
+            return;
+        }
+        const int64_t t_cond = (int64_t)(req.body.size() / row_bytes);
+        const bool do_reset = (req.has_param("reset") && req.get_param_value("reset") == "1");
+        const int max_new = req.has_param("max_new") ? std::max(1, std::min(512, std::stoi(req.get_param_value("max_new")))) : 26;
+        const int min_new = req.has_param("min_new") ? std::max(0, std::stoi(req.get_param_value("min_new"))) : 0;
+        const int eos_id = req.has_param("eos") ? std::stoi(req.get_param_value("eos")) : 6561;
+        const float temp = req.has_param("temp") ? std::max(1e-4f, std::stof(req.get_param_value("temp"))) : 0.8f;
+        const float rep_pen = req.has_param("rep_pen") ? std::stof(req.get_param_value("rep_pen")) : 1.05f;
+        const bool force_no_stop = (req.has_param("force_no_stop") && req.get_param_value("force_no_stop") == "1");
+
+        std::lock_guard<std::mutex> lk(mu);
+        auto s0 = std::chrono::steady_clock::now();
+        if (do_reset) tts_st.reset();
+        const size_t n_u16 = (size_t)(t_cond * H);
+        if (tts_in_dev.size() < n_u16) tts_in_dev = faf::DeviceBuffer<uint16_t>(n_u16, "tts_in");
+        FAF_HIP_CHECK(hipMemcpyAsync(tts_in_dev.get(), req.body.data(), req.body.size(),
+                                     hipMemcpyHostToDevice, tower_stream), "tts_gen H2D");
+
+        std::vector<uint16_t> h_logits_bf16((size_t)V);
+        std::vector<float> logits((size_t)V);
+        std::vector<int32_t> generated;
+        generated.reserve((size_t)max_new);
+        std::vector<uint8_t> seen((size_t)V, 0);
+
+        int t_end = 0;
+        int32_t prev_tok = 0;
+        for (int t = 0; t < max_new; ++t) {
+            if (t == 0) {
+                tts->forward_embeds(tts_in_dev.get(), t_cond, tts_st, tower_stream);
+            } else {
+                tts->forward_code_token(prev_tok, tts_st, tower_stream);
+            }
+            FAF_HIP_CHECK(hipMemcpyAsync(h_logits_bf16.data(), tts_st.logits.get(), (size_t)V * 2,
+                                         hipMemcpyDeviceToHost, tower_stream), "tts_gen logits D2H");
+            FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "tts_gen sync");
+
+            for (int64_t i = 0; i < V; ++i) {
+                uint32_t u = ((uint32_t)h_logits_bf16[(size_t)i]) << 16;
+                float f;
+                std::memcpy(&f, &u, 4);
+                logits[(size_t)i] = f / temp;
+            }
+            if (t > 0 && rep_pen != 1.0f) {
+                for (int64_t tok = 0; tok < V; ++tok) {
+                    if (seen[(size_t)tok]) {
+                        float &v = logits[(size_t)tok];
+                        v = (v < 0.0f) ? (v * rep_pen) : (v / rep_pen);
+                    }
+                }
+            }
+            if ((force_no_stop || t < min_new) && eos_id >= 0 && eos_id < V) {
+                logits[(size_t)eos_id] = -1e30f;
+            }
+            // Stable softmax + multinomial sample
+            float mx = -1e30f;
+            for (int64_t i = 0; i < V; ++i) if (logits[(size_t)i] > mx) mx = logits[(size_t)i];
+            double sum = 0.0;
+            for (int64_t i = 0; i < V; ++i) {
+                float p = std::exp(logits[(size_t)i] - mx);
+                logits[(size_t)i] = p;
+                sum += (double)p;
+            }
+            std::uniform_real_distribution<double> u01(0.0, sum);
+            double r = u01(tts_rng);
+            int32_t next_tok = (int32_t)(V - 1);
+            double acc = 0.0;
+            for (int64_t i = 0; i < V; ++i) {
+                acc += (double)logits[(size_t)i];
+                if (acc >= r) { next_tok = (int32_t)i; break; }
+            }
+            t_end = t;
+            if (next_tok == eos_id) {
+                break;
+            }
+            generated.push_back(next_tok);
+            if (next_tok >= 0 && next_tok < V) seen[(size_t)next_tok] = 1;
+            prev_tok = next_tok;
+        }
+        // Match modeling_minicpmo.py: return new_tokens[:, 0:t_end, :]
+        const int n_ret = std::min((int)generated.size(), t_end);
+        std::string out;
+        out.resize((size_t)n_ret * 4);
+        if (n_ret > 0) std::memcpy(out.data(), generated.data(), out.size());
+        auto s1 = std::chrono::steady_clock::now();
+        res.set_header("X-Tts-Pos", std::to_string(tts_st.past_len));
+        res.set_header("X-Faf-Ms", std::to_string(std::chrono::duration<double, std::milli>(s1 - s0).count()));
+        res.set_content(std::move(out), "application/octet-stream");
+    });
+
     svr.Post("/v1/omni/token2wav_setup", [&](const httplib::Request &req, httplib::Response &res) {
         if (!t2w_native) {
             res.status = 503;
@@ -333,16 +439,28 @@ int main(int argc, char **argv) {
         std::vector<int32_t> pt_cat(pt, pt + t_pt);
         for (int i = 0; i < 3; ++i) pt_cat.push_back(pt[i]);
 
+        // FNV-1a 64-bit hash of the prompt payload for instant GPU cache restore on repeat turns
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : req.body) { h ^= (uint64_t)c; h *= 1099511628211ULL; }
+        if (h == 0) h = 1;
+
         std::lock_guard<std::mutex> lk(mu);
         auto s0 = std::chrono::steady_clock::now();
         std::memcpy(active_spk.data(), spk, 192 * sizeof(float));
-        flow->setup_cache(pt_cat.data(), (int64_t)pt_cat.size(), pf, t_pf, active_spk.data(),
-                          flow_noise.data(), kNoiseLen, flow_st, tower_stream);
+        bool cache_hit = false;
+        if (flow_snap.key_hash == h) {
+            flow_snap.restore(flow_st, tower_stream);
+            cache_hit = true;
+        } else {
+            flow->setup_cache(pt_cat.data(), (int64_t)pt_cat.size(), pf, t_pf, active_spk.data(),
+                              flow_noise.data(), kNoiseLen, flow_st, tower_stream);
+            flow_snap.save(h, flow_st, tower_stream);
+        }
         FAF_HIP_CHECK(hipStreamSynchronize(tower_stream), "t2w setup sync");
         auto s1 = std::chrono::steady_clock::now();
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "{\"status\":\"ok\",\"prompt_mel_frames\":%d,\"ms\":%.2f}",
-                      t_pf, std::chrono::duration<double, std::milli>(s1 - s0).count());
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "{\"status\":\"ok\",\"prompt_mel_frames\":%d,\"cached\":%s,\"ms\":%.2f}",
+                      t_pf, cache_hit ? "true" : "false", std::chrono::duration<double, std::milli>(s1 - s0).count());
         res.set_content(buf, "application/json");
     });
 

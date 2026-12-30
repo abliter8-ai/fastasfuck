@@ -243,7 +243,7 @@ add_library(ht_trellis_cpu SHARED EXCLUDE_FROM_ALL tools/ht_trellis/ht_trellis.c
 target_compile_options(ht_trellis_cpu PRIVATE -ffp-contract=off -fopenmp)
 target_link_options(ht_trellis_cpu PRIVATE -fopenmp)
 
-add_library(faf_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/qwen35moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp runtime/minicpm_vision.cpp runtime/minicpm_audio.cpp
+add_library(faf_model STATIC runtime/qwen4exp.cpp runtime/qwen4moe.cpp runtime/qwen35moe.cpp runtime/mistral5.cpp runtime/vision_tower.cpp runtime/minicpm_vision.cpp runtime/minicpm_audio.cpp runtime/minicpm_tts.cpp
     runtime/head_build.cpp
     runtime/faf_loader.cpp runtime/ngram_rows.cpp runtime/ngram_table.cpp runtime/act_pca.cpp)
 target_link_libraries(faf_model PUBLIC faf_kernels faf_formats faf_runtime)
@@ -434,6 +434,7 @@ faf_add_exe(test_ablit faf_serve_model)
 faf_add_exe(test_qwen35moe_parity faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_minicpm_vision_parity faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_minicpm_audio_parity faf_model faf_kernels faf_formats faf_runtime)
+faf_add_exe(test_minicpm_tts_parity faf_model faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_page_pool faf_kernels faf_formats faf_runtime)
 faf_add_exe(test_kv_eviction faf_serve)
 faf_add_exe(test_share_prefill faf_serve)

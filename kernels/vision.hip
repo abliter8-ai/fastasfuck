@@ -1275,4 +1275,120 @@ void minicpm_avg_pool1d(const void *in, void *out, int64_t t_in, int64_t d, int6
     FAF_HIP_CHECK_LAUNCH(fn, " t_out=", t_out);
 }
 
+
+// ------------------------------------------------------------------ MiniCPM-o 5.5 Llama TTS helper
+
+template <typename T>
+__global__ void minicpm_llama_kv_rope_store_kernel(const T *__restrict__ qkv, T *__restrict__ k_cache,
+                                                   T *__restrict__ v_cache, int64_t t_new, int64_t past_len,
+                                                   int64_t heads, int64_t hd, float rope_theta) {
+    const int64_t d = heads * hd;
+    const int64_t half = hd / 2;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t_new * heads * half) return;
+    const int64_t r = idx / (heads * half);
+    const int64_t rem = idx - r * (heads * half);
+    const int64_t h = rem / half;
+    const int64_t j = rem - h * half;
+
+    const float pos = (float)(past_len + r);
+    const float ang = pos * powf(rope_theta, -2.0f * (float)j / (float)hd);
+    const float c = cosf(ang), s = sinf(ang);
+
+    const T *row = qkv + r * (3 * d);
+    const int64_t off0 = h * hd + j;
+    const int64_t off1 = h * hd + j + half;
+
+    const float k0 = load_as_f32(row + d + off0), k1 = load_as_f32(row + d + off1);
+    store_f32(k_cache + (past_len + r) * d + off0, k0 * c - k1 * s);
+    store_f32(k_cache + (past_len + r) * d + off1, k1 * c + k0 * s);
+
+    v_cache[(past_len + r) * d + off0] = row[2 * d + off0];
+    v_cache[(past_len + r) * d + off1] = row[2 * d + off1];
+}
+
+template <typename T>
+__global__ void minicpm_llama_causal_attn_kernel(const T *__restrict__ qkv, const T *__restrict__ k_cache,
+                                                 const T *__restrict__ v_cache, T *__restrict__ out,
+                                                 int64_t past_len, int64_t heads, int64_t hd, float scale,
+                                                 float rope_theta) {
+    const int64_t r = (int64_t)blockIdx.x;
+    const int64_t h = (int64_t)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    const int64_t d = heads * hd;
+    const int64_t half = hd / 2;
+    const int64_t h_off = h * hd;
+    const int64_t kv_len = past_len + r + 1;
+    const float pos = (float)(past_len + r);
+
+    const T *q_row = qkv + r * (3 * d) + h_off;
+    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float ov[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int n_el = 0;
+    for (int64_t i = lane; i < hd; i += 32) {
+        const bool hi = (i >= half);
+        const int64_t j = hi ? (i - half) : i;
+        const float ang = pos * powf(rope_theta, -2.0f * (float)j / (float)hd);
+        const float c = cosf(ang), s = sinf(ang);
+        const float q0 = load_as_f32(q_row + j);
+        const float q1 = load_as_f32(q_row + j + half);
+        qv[n_el++] = hi ? (q1 * c + q0 * s) : (q0 * c - q1 * s);
+    }
+
+    float m = -1e30f, l = 0.0f;
+    for (int64_t c = 0; c < kv_len; ++c) {
+        const T *k_row = k_cache + c * d + h_off;
+        float dot = 0.0f;
+        int e = 0;
+        for (int64_t i = lane; i < hd; i += 32) dot += qv[e++] * load_as_f32(k_row + i);
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
+        const float s = dot * scale;
+        const float m_new = (s > m) ? s : m;
+        const float alpha = expf(m - m_new);
+        const float beta = expf(s - m_new);
+        const T *v_row = v_cache + c * d + h_off;
+        e = 0;
+        for (int64_t i = lane; i < hd; i += 32) {
+            ov[e] = ov[e] * alpha + beta * load_as_f32(v_row + i);
+            ++e;
+        }
+        l = l * alpha + beta;
+        m = m_new;
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    T *o_row = out + r * d + h_off;
+    int e = 0;
+    for (int64_t i = lane; i < hd; i += 32) store_f32(o_row + i, ov[e++] * inv_l);
+}
+
+void minicpm_llama_rope_kv_attn(const void *qkv, void *k_cache, void *v_cache, void *out,
+                                int64_t t_new, int64_t past_len, int64_t heads, int64_t hd,
+                                float rope_theta, Act act, hipStream_t stream) {
+    const char *fn = "minicpm_llama_rope_kv_attn";
+    FAF_CHECK(t_new >= 1 && past_len >= 0 && heads >= 1 && hd >= 2 && (hd % 2) == 0 && hd <= 128, fn, ": bad dims");
+    const size_t es = act_elem_size(fn, act);
+    check_aligned(qkv, es, fn, "qkv");
+    check_aligned(k_cache, es, fn, "k_cache");
+    check_aligned(v_cache, es, fn, "v_cache");
+    check_aligned(out, es, fn, "out");
+    const float scale = (float)(1.0 / std::sqrt((double)hd));
+    const int64_t rope_n = t_new * heads * (hd / 2);
+    const dim3 grid((unsigned)t_new, (unsigned)heads);
+    if (act == Act::F32) {
+        minicpm_llama_kv_rope_store_kernel<float><<<grid_for(rope_n), kThreads, 0, stream>>>(
+            (const float *)qkv, (float *)k_cache, (float *)v_cache, t_new, past_len, heads, hd, rope_theta);
+        minicpm_llama_causal_attn_kernel<float><<<grid, dim3(32), 0, stream>>>(
+            (const float *)qkv, (const float *)k_cache, (const float *)v_cache, (float *)out,
+            past_len, heads, hd, scale, rope_theta);
+    } else {
+        minicpm_llama_kv_rope_store_kernel<uint16_t><<<grid_for(rope_n), kThreads, 0, stream>>>(
+            (const uint16_t *)qkv, (uint16_t *)k_cache, (uint16_t *)v_cache, t_new, past_len, heads, hd, rope_theta);
+        minicpm_llama_causal_attn_kernel<uint16_t><<<grid, dim3(32), 0, stream>>>(
+            (const uint16_t *)qkv, (const uint16_t *)k_cache, (const uint16_t *)v_cache, (uint16_t *)out,
+            past_len, heads, hd, scale, rope_theta);
+    }
+    FAF_HIP_CHECK_LAUNCH(fn, " t_new=", t_new, " past_len=", past_len);
+}
+
 }  // namespace faf::kernels

@@ -293,30 +293,32 @@ __global__ void hift_source_hn_nsf_kernel(const float *__restrict__ f0, const fl
     constexpr float kAmp = 0.1f;
     constexpr float kTwoPi = 6.2831853071795864769f;
 
-    float phase_base[9];
-    for (int h = 0; h < 9; ++h) phase_base[h] = 0.0f;
-    for (int64_t i = 0; i <= m; ++i) {
+    // Continuous per-sample harmonic phase (zero 480-sample step discontinuities!)
+    float phase_prev[9];
+    for (int h = 0; h < 9; ++h) phase_prev[h] = 0.0f;
+    for (int64_t i = 0; i < m; ++i) {
         const float fi = f0[i];
         for (int h = 0; h < 9; ++h) {
-            float rad = fmodf(fi * (float)(h + 1) / kSr, 1.0f);
-            phase_base[h] += rad;
+            phase_prev[h] += fmodf(fi * (float)(h + 1) / kSr, 1.0f) * 480.0f;
         }
     }
     const float fm = f0[m];
     const float uv = (fm > 10.0f) ? 1.0f : 0.0f;
-    float s_val = l_b[0];
-    for (int h = 0; h < 9; ++h) {
-        const float sw = (uv > 0.5f) ? (sinf(phase_base[h] * kTwoPi * 480.0f) * kAmp) : 0.0f;
-        s_val += sw * l_w[h];
-    }
-    // Notice: SineGen2 with causal=True uses mode="nearest" for the 480x phase upsample!
-    // So all 480 samples in frame m share the exact same voiced sine value (+ tiny deterministic hash noise).
+    float rad_step[9];
+    for (int h = 0; h < 9; ++h) rad_step[h] = fmodf(fm * (float)(h + 1) / kSr, 1.0f);
+
     const int64_t base = m * 480;
     for (int k = 0; k < 480; ++k) {
-        // Tiny deterministic noise for unvoiced frames (std = 0.033 / voiced 0.003)
-        uint32_t h = (uint32_t)((base + k) * 2654435761u);
-        h ^= h >> 16; h *= 2246822519u; h ^= h >> 13;
-        const float u = ((float)(h & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+        float s_val = l_b[0];
+        if (uv > 0.5f) {
+            for (int h = 0; h < 9; ++h) {
+                const float ph = (phase_prev[h] + (float)k * rad_step[h]) * kTwoPi;
+                s_val += sinf(ph) * kAmp * l_w[h];
+            }
+        }
+        uint32_t hh = (uint32_t)((base + k) * 2654435761u);
+        hh ^= hh >> 16; hh *= 2246822519u; hh ^= hh >> 13;
+        const float u = ((float)(hh & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
         const float n_amp = (uv > 0.5f) ? 0.003f : (kAmp / 3.0f);
         s_out[base + k] = tanhf(s_val + n_amp * u * 0.25f);
     }

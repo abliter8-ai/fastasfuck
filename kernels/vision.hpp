@@ -130,4 +130,12 @@ void minicpm_relu(void *x, int64_t n, Act act, hipStream_t stream);
 void minicpm_avg_pool1d(const void *in, void *out, int64_t t_in, int64_t d, int64_t step,
                         Act act, hipStream_t stream);
 
+
+// MiniCPM-o 5.5 Llama TTS decoder helper (zero-spill, BF16/F32):
+// Applies 1D Llama rotate_half RoPE to Q and K in qkv [t_new, 3*d], appends K/V to cache at
+// [past_len..past_len+t_new), and computes causal online-softmax attention (zero LDS).
+void minicpm_llama_rope_kv_attn(const void *qkv, void *k_cache, void *v_cache, void *out,
+                                int64_t t_new, int64_t past_len, int64_t heads, int64_t hd,
+                                float rope_theta, Act act, hipStream_t stream);
+
 }  // namespace faf::kernels

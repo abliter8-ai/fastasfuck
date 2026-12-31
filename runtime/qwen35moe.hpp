@@ -320,6 +320,7 @@ public:
     std::vector<float> last_full_logits_slice(int64_t at, int64_t rows);
     std::vector<float> last_full_logits_indices(const std::vector<int64_t> &indices);
     std::vector<uint16_t> capture_calibration_hidden_states(const std::vector<int32_t> &ids, int mtp_steps = 0);
+    std::vector<std::vector<float>> forward_last_residuals(const std::vector<int32_t> &ids);
     void forward_embeds_hidden(int seq, const uint16_t *embeds_bf16, int64_t T, uint16_t *out_hidden_bf16, bool last_only = false);
 
     // Snapshots & state serialization
@@ -335,11 +336,11 @@ public:
     void export_state(int seq, const Qwen35MoeSnapshot &s, void *dst, size_t dst_bytes, int64_t from = 0) const;
     void import_state(int seq, const void *src, size_t src_bytes, int64_t n, int64_t from = 0);
 
-    // Abliteration stubs (Phase 1)
-    bool ablit_active() const { return false; }
-    void set_ablit(const AblitSpec &) {}
-    void clear_ablit() {}
-    void set_ablit_enabled(bool) {}
+    void set_ablit(const AblitSpec &spec);
+    void clear_ablit();
+    void set_ablit_enabled(bool enabled);
+    bool has_ablit() const { return ablit_.has_value(); }
+    bool ablit_active() const { return ablit_enabled_ && ablit_.has_value(); }
 
     PleStats ple_stats() const { return {}; }
     PleStats ple_stats(int) const { return {}; }
@@ -347,9 +348,21 @@ public:
     VisionStats vision_stats() const { return {}; }
 
 private:
+    struct AblitState {
+        bool per_layer = false;
+        bool positive_only = false;
+        std::vector<float> attn_w;
+        std::vector<float> mlp_w;
+        DeviceBuffer<float> r;
+    };
+    std::optional<AblitState> ablit_;
+    bool ablit_enabled_ = false;
+    void project_ablit(void *y, int64_t rows, int64_t layer, float w);
+
     void forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vector<int32_t> &ids, int64_t n_logits,
                             bool copy_logits_src, int64_t src_row_offset, bool emit_stage_probe,
-                            const uint16_t *ext_embeds_bf16 = nullptr, int64_t ext_T = 0);
+                            const uint16_t *ext_embeds_bf16 = nullptr, int64_t ext_T = 0,
+                            std::vector<std::vector<float>> *out_layer_residuals = nullptr);
     void run_lm_head(const uint8_t *src, int64_t rows, bool compute_cands, std::vector<float> &out_logits);
     void ensure_seq_pages(Qwen35MoeSeqState &sq, int64_t end);
     void clear_pending_cands();

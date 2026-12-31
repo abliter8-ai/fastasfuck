@@ -5,9 +5,12 @@
 #include "runtime/minicpm_tts.hpp"
 #include "runtime/minicpm_vision.hpp"
 #include "runtime/qwen35moe.hpp"
+#include "serve/qwen_session_backend.hpp"
 #include "third_party/cpp-httplib/httplib.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <optional>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,6 +53,21 @@ int main(int argc, char **argv) {
     faf::Qwen35MoeModel model(weights);
     faf::Qwen35MoeSession session(model, capacity, /*max_tokens=*/2048, faf::PrefillMath::WmmaBf16, /*mtp=*/false,
                                   faf::KvFormat::Q8);
+    std::optional<faf::AblitSpec> ablit_spec;
+    bool uncensor_on = false;
+    {
+        const auto sibling = std::filesystem::path(weights).parent_path() / "uncensor_spec.json";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(sibling, ec)) {
+            ablit_spec = faf::load_ablit_spec(sibling.string());
+            session.set_ablit(*ablit_spec);
+            session.set_ablit_enabled(false);
+            std::fprintf(stderr, "[faf_omni_bridge] uncensor spec %s hidden=%lld layers=%zu\n",
+                         sibling.c_str(), (long long)ablit_spec->hidden, ablit_spec->attn_w.size());
+        } else {
+            std::fprintf(stderr, "[faf_omni_bridge] no sibling uncensor spec at %s\n", sibling.c_str());
+        }
+    }
 
     std::unique_ptr<faf::MiniCpmVisionTower> vision;
     faf::MiniCpmVisionScratch vis_sc;
@@ -109,15 +127,16 @@ int main(int argc, char **argv) {
 
     svr.Get("/health", [&](const httplib::Request &, httplib::Response &res) {
         std::lock_guard<std::mutex> lk(mu);
-        char buf[512];
+        char buf[768];
         std::snprintf(buf, sizeof(buf),
                       "{\"status\":\"ok\",\"pos\":%lld,\"d\":%lld,\"layers\":%lld,\"capacity\":%lld,"
                       "\"vision_native\":%s,\"audio_native\":%s,\"tts_native\":%s,\"token2wav_native\":%s,"
-                      "\"audio_pos\":%lld,\"tts_pos\":%lld}",
+                      "\"audio_pos\":%lld,\"tts_pos\":%lld,\"uncensor\":%s,\"uncensor_spec\":%s}",
                       (long long)session.pos(0), (long long)D, (long long)model.dims().layers, (long long)capacity,
                       vision ? "true" : "false", audio ? "true" : "false",
                       tts ? "true" : "false", t2w_native ? "true" : "false",
-                      (long long)aud_st.past_len, (long long)tts_st.past_len);
+                      (long long)aud_st.past_len, (long long)tts_st.past_len,
+                      uncensor_on ? "true" : "false", ablit_spec ? "true" : "false");
         res.set_content(buf, "application/json");
     });
 
@@ -140,8 +159,30 @@ int main(int argc, char **argv) {
         const bool last_only = (req.has_param("last_only") && req.get_param_value("last_only") == "1");
         const int64_t out_rows = last_only ? 1 : T;
         std::string out(out_rows * row_bytes, '\0');
+        int want_uncensor = uncensor_on ? 1 : 0;
+        bool set_uncensor = false;
+        if (req.has_param("uncensor")) {
+            const std::string v = req.get_param_value("uncensor");
+            if (v != "0" && v != "1") {
+                res.status = 400;
+                res.set_content("{\"error\":\"uncensor must be 0 or 1\"}", "application/json");
+                return;
+            }
+            want_uncensor = v == "1" ? 1 : 0;
+            set_uncensor = true;
+        }
+        if (want_uncensor == 1 && !ablit_spec) {
+            res.status = 503;
+            res.set_content("{\"error\":\"uncensor spec not loaded\"}", "application/json");
+            return;
+        }
 
         std::lock_guard<std::mutex> lk(mu);
+        if (set_uncensor && ((want_uncensor == 1) != uncensor_on)) {
+            session.reset(0);
+            session.set_ablit_enabled(want_uncensor == 1);
+            uncensor_on = want_uncensor == 1;
+        }
         auto s0 = std::chrono::steady_clock::now();
         session.forward_embeds_hidden(0, reinterpret_cast<const uint16_t *>(req.body.data()), T,
                                       reinterpret_cast<uint16_t *>(out.data()), last_only);

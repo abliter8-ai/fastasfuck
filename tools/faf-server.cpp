@@ -770,7 +770,17 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     const std::string uncensor_preset =
         (std::is_same_v<ModelT, Qwen4MoeModel> || std::is_same_v<ModelT, Qwen35MoeModel>) ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
     std::string uncensor_spec_path;
-    const AblitSpec ablit_spec = load_startup_ablit_spec(settings, uncensor_preset, uncensor_spec_path);
+    AblitSpec ablit_spec;
+    const ConfigSetting &uncensor_opt = settings.setting("uncensor-spec");
+    const auto sibling_spec = std::filesystem::path(weights).parent_path() / "uncensor_spec.json";
+    std::error_code sibling_ec;
+    if (is_qwen35_moe && uncensor_opt.source == "default" &&
+        std::filesystem::is_regular_file(sibling_spec, sibling_ec)) {
+        uncensor_spec_path = sibling_spec.string();
+        ablit_spec = load_ablit_spec(uncensor_spec_path);
+    } else {
+        ablit_spec = load_startup_ablit_spec(settings, uncensor_preset, uncensor_spec_path);
+    }
     FAF_CHECK(ablit_spec.rank == 1,
               "faf-server: uncensor on qwen only supports rank-1 direction (got rank=", ablit_spec.rank,
               ") in '", uncensor_spec_path, "'");

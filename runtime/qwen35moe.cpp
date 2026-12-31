@@ -4,6 +4,7 @@
 #include "common/check.hpp"
 #include "common/hip_check.hpp"
 #include "common/log.hpp"
+#include "kernels/ablit.hpp"
 #include "kernels/embedding.hpp"
 #include "kernels/kv8.hpp"
 #include "kernels/linear.hpp"
@@ -441,7 +442,8 @@ void Qwen35MoeSession::ensure_seq_pages(Qwen35MoeSeqState &sq, int64_t end) {
 
 void Qwen35MoeSession::forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vector<int32_t> &ids, int64_t n_logits,
                                           bool copy_logits_src, int64_t src_row_offset, bool emit_stage_probe,
-                                          const uint16_t *ext_embeds_bf16, int64_t ext_T) {
+                                          const uint16_t *ext_embeds_bf16, int64_t ext_T,
+                                          std::vector<std::vector<float>> *out_layer_residuals) {
     const Qwen35MoeDims &D = m_.dims();
     const int64_t T = ext_embeds_bf16 ? ext_T : (int64_t)ids.size();
     FAF_CHECK(T >= 1 && T <= max_tokens_, "Qwen35MoeSession: bad T=", T, " max_tokens=", max_tokens_);
@@ -599,6 +601,7 @@ void Qwen35MoeSession::forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vect
             lin(core_.get(), l.o_proj, y_.get(), T, act);
         }
 
+        project_ablit(y_.get(), T, i, ablit_active() ? ablit_->attn_w[(size_t)i] : 0.0f);
         kernels::residual_add(x_.get(), y_.get(), T * D.d, act, stream_);
 
         // MoE MLP
@@ -635,7 +638,38 @@ void Qwen35MoeSession::forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vect
             kernels::moe_shared_add(y_.get(), sh_y_.get(), router_logits_.get() + D.experts, D.experts + 1, T, D.d,
                                     (uint32_t)D.experts, act, router_err_.get(), stream_);
         }
+        project_ablit(y_.get(), T, i, ablit_active() ? ablit_->mlp_w[(size_t)i] : 0.0f);
         kernels::residual_add(x_.get(), y_.get(), T * D.d, act, stream_);
+
+        if (out_layer_residuals) {
+            if (out_layer_residuals->size() != (size_t)D.layers) {
+                out_layer_residuals->assign((size_t)D.layers, std::vector<float>((size_t)D.d, 0.0f));
+            }
+            std::vector<uint16_t> host_row((size_t)D.d);
+            const uint8_t *last_row = x_.get() + (size_t)((T - 1) * D.d) * e;
+            FAF_HIP_CHECK(hipMemcpyAsync(host_row.data(), last_row, (size_t)D.d * sizeof(uint16_t),
+                                         hipMemcpyDeviceToHost, stream_), "q35 residual capture");
+            FAF_HIP_CHECK(hipStreamSynchronize(stream_), "q35 residual capture sync");
+            auto &dst = (*out_layer_residuals)[(size_t)i];
+            for (int64_t k = 0; k < D.d; ++k) {
+                if (act == Act::BF16) {
+                    uint32_t bits = static_cast<uint32_t>(host_row[(size_t)k]) << 16;
+                    float f;
+                    std::memcpy(&f, &bits, sizeof(f));
+                    dst[(size_t)k] = f;
+                } else {
+                    uint16_t h = host_row[(size_t)k];
+                    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+                    uint32_t exp = (h >> 10) & 0x1Fu;
+                    uint32_t mant = h & 0x03FFu;
+                    uint32_t bits = (exp == 0) ? sign : (exp == 31 ? (sign | 0x7F800000u | (mant << 13))
+                                                                   : (sign | ((exp + 112u) << 23) | (mant << 13)));
+                    float f;
+                    std::memcpy(&f, &bits, sizeof(f));
+                    dst[(size_t)k] = f;
+                }
+            }
+        }
 
         if (i == 0) show("llm.layer0_out", x_.get(), D.d, pt);
         if (i == 3) show("llm.layer3_out", x_.get(), D.d, pt);
@@ -724,6 +758,12 @@ void Qwen35MoeSession::run_lm_head(const uint8_t *src, int64_t rows, bool comput
                                      (size_t)(n * D.vocab) * sizeof(float), hipMemcpyDeviceToHost, stream_),
                       "q35 logits d2h");
     }
+}
+
+std::vector<std::vector<float>> Qwen35MoeSession::forward_last_residuals(const std::vector<int32_t> &ids) {
+    std::vector<std::vector<float>> res;
+    forward_seq_hidden(*seqs_[0], ids, 0, false, 0, /*emit_stage_probe=*/false, nullptr, 0, &res);
+    return res;
 }
 
 std::vector<float> Qwen35MoeSession::forward(const std::vector<int32_t> &ids, int64_t n_logits) {
@@ -986,6 +1026,7 @@ std::vector<float> Qwen35MoeSession::forward_batch(std::vector<BatchRun> &runs, 
                     lin(core_.get(), l.o_proj, y_.get(), total_T, act);
                 }
 
+                project_ablit(y_.get(), total_T, i, ablit_active() ? ablit_->attn_w[(size_t)i] : 0.0f);
                 kernels::residual_add(x_.get(), y_.get(), total_T * D.d, act, stream_);
                 kernels::rmsnorm_zc(x_.get(), l.post_attention_layernorm, u_.get(), total_T, D.d, D.eps, act, stream_);
                 if (wmma && total_T >= kWmmaMinTokens)
@@ -1022,6 +1063,7 @@ std::vector<float> Qwen35MoeSession::forward_batch(std::vector<BatchRun> &runs, 
                     kernels::moe_shared_add(y_.get(), sh_y_.get(), router_logits_.get() + D.experts, D.experts + 1,
                                             total_T, D.d, (uint32_t)D.experts, act, router_err_.get(), stream_);
                 }
+                project_ablit(y_.get(), total_T, i, ablit_active() ? ablit_->mlp_w[(size_t)i] : 0.0f);
                 kernels::residual_add(x_.get(), y_.get(), total_T * D.d, act, stream_);
             }
 
@@ -1374,4 +1416,39 @@ void Qwen35MoeSession::import_state(int seq, const void *src, size_t src_bytes, 
     FAF_HIP_CHECK(hipStreamSynchronize(stream_), "q35 import sync");
 }
 
+void Qwen35MoeSession::project_ablit(void *y, int64_t rows, int64_t layer, float w) {
+    if (!ablit_active() || w == 0.0f || rows <= 0) return;
+    const Qwen35MoeDims &D = m_.dims();
+    const float *r_ptr = ablit_->r.get() + (ablit_->per_layer ? layer * D.d : 0);
+    kernels::ablit_project(y, r_ptr, w, rows, D.d, m_.act(), stream_, ablit_->positive_only);
+}
+
+void Qwen35MoeSession::set_ablit(const AblitSpec &spec) {
+    const Qwen35MoeDims &D = m_.dims();
+    FAF_CHECK(spec.rank == 1, "Qwen35MoeSession::set_ablit: only rank-1 direction is supported (got rank=", spec.rank, ")");
+    FAF_CHECK(spec.hidden == D.d, "Qwen35MoeSession::set_ablit: spec hidden ", spec.hidden, " != model hidden ", D.d);
+    const int64_t expected_r = (spec.per_layer ? D.layers : 1) * D.d;
+    FAF_CHECK((int64_t)spec.r.size() == expected_r, "Qwen35MoeSession::set_ablit: direction length ", spec.r.size(),
+              " != expected ", expected_r);
+    FAF_CHECK((int64_t)spec.attn_w.size() == D.layers && (int64_t)spec.mlp_w.size() == D.layers,
+              "Qwen35MoeSession::set_ablit: spec layer weights (", spec.attn_w.size(), "/", spec.mlp_w.size(),
+              ") must equal model layers (", D.layers, ")");
+    AblitState st;
+    st.per_layer = spec.per_layer;
+    st.positive_only = spec.positive_only;
+    st.attn_w = spec.attn_w;
+    st.mlp_w = spec.mlp_w;
+    st.r = DeviceBuffer<float>((size_t)expected_r, "q35 ablit direction");
+    FAF_HIP_CHECK(hipMemcpy(st.r.get(), spec.r.data(), (size_t)expected_r * sizeof(float), hipMemcpyHostToDevice),
+                  "Qwen35MoeSession::set_ablit: upload direction");
+    ablit_ = std::move(st);
+    ablit_enabled_ = true;
+}
+
+void Qwen35MoeSession::clear_ablit() {
+    ablit_.reset();
+    ablit_enabled_ = false;
+}
+
+void Qwen35MoeSession::set_ablit_enabled(bool enabled) { ablit_enabled_ = enabled && ablit_.has_value(); }
 }  // namespace faf

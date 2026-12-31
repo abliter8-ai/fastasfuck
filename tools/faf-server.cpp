@@ -768,7 +768,8 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
 
     // Uncensor spec: always loaded so <model-id> and <model-id>-ablit are both served from one weight load.
     const std::string uncensor_preset =
-        (std::is_same_v<ModelT, Qwen4MoeModel> || std::is_same_v<ModelT, Qwen35MoeModel>) ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think";
+        is_qwen35_moe ? "minicpm-o-5.5-uncensor"
+                      : (is_qwen4_moe ? "qwen4-35b-a3b-uncensor" : "qwen-uncensor-think");
     std::string uncensor_spec_path;
     AblitSpec ablit_spec;
     const ConfigSetting &uncensor_opt = settings.setting("uncensor-spec");

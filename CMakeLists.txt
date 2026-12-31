@@ -311,6 +311,7 @@ set(FAF_BUILTIN_ABLIT_PRESETS
     qwen-uncensor-think
     qwen4-35b-a3b-uncensor
     mistral5-nano-uncensor
+    minicpm-o-5.5-uncensor
 )
 set(FAF_BUILTIN_ABLIT_DEPS "${CMAKE_SOURCE_DIR}/tools/embed_presets.py")
 foreach(_p ${FAF_BUILTIN_ABLIT_PRESETS})

@@ -521,7 +521,7 @@ void Qwen35MoeSession::forward_seq_hidden(Qwen35MoeSeqState &sq, const std::vect
                                    beta_.get(), g_.get(), act, stream_);
                 if (act == Act::BF16 && wmma && T >= kWmmaMinTokens) {
                     kernels::DeltaRuleNorm dn{proj_.get() + (size_t)D.conv_c * e, D.gstride, l.gdn_norm, D.eps,
-                                              m_.gate_act()};
+                                              nullptr, 0, m_.gate_act()};
                     kernels::delta_rule(qkv_.get(), beta_.get(), g_.get(), ds, sq.rec_state[(size_t)i].get(),
                                         sq.rec_state[(size_t)i].get(), fresh, gnorm_.get(), act, stream_,
                                         kernels::DeltaRulePath::ChunkedWmma, precision_.gdn, dn);
@@ -934,7 +934,7 @@ std::vector<float> Qwen35MoeSession::forward_batch(std::vector<BatchRun> &runs, 
                                                beta_.get(), g_.get(), act, stream_);
                             if (act == Act::BF16 && wmma && Tk >= kWmmaMinTokens) {
                                 kernels::DeltaRuleNorm dn{p_in + (size_t)D.conv_c * e, D.gstride, l.gdn_norm, D.eps,
-                                                          m_.gate_act()};
+                                                          nullptr, 0, m_.gate_act()};
                                 kernels::delta_rule(qkv_.get(), beta_.get(), g_.get(), ds,
                                                     sq.rec_state[(size_t)i].get(), sq.rec_state[(size_t)i].get(), fresh,
                                                     g_out, act, stream_, kernels::DeltaRulePath::ChunkedWmma,
